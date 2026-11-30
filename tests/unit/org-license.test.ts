@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getSql } from "@/lib/db";
 import { ensurePersonalWorkspace } from "@/lib/workspaces/repository.server";
-import { BETA_LIFETIME_CUTOFF_ISO, hasAppAccess, emptyBilling, mirrorAccessFor } from "@/lib/billing";
+import { BETA_LIFETIME_CUTOFF_ISO, hasAppAccess, emptyBilling, mirrorAccessFor, mirrorEntitlement } from "@/lib/billing";
 import {
   getEntitlement,
   grantVerifiedCheckout,
@@ -20,6 +20,7 @@ import {
   orgSeatsToCsv,
   readmitOrgLicenseAgent,
   releaseOrgLicenseSeats,
+  resetOrgLicenseSchemaCheck,
   rotateOrgLicenseCode,
   updateOrgLicense,
 } from "@/lib/billing/org-license.server";
@@ -501,6 +502,7 @@ describe("brokerage license codes", () => {
     const sql = await getSql();
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     const rollback = new Error("roll back the simulated missing migration");
+    resetOrgLicenseSchemaCheck();
     await expect(
       sql.transaction(async (tx) => {
         await tx.query("alter table org_license_seats rename to org_license_seats_not_yet_migrated");
@@ -509,13 +511,35 @@ describe("brokerage license codes", () => {
           source: "code",
           orgLicense: null,
         });
+        // The caller's transaction must still be usable afterwards (callers
+        // such as startVisibilityBatch check access inside one).
+        await expect(tx.query("select 1 as still_usable")).resolves.toEqual([{ still_usable: 1 }]);
         throw rollback;
       }),
     ).rejects.toBe(rollback);
-    expect(errors).toHaveBeenCalledWith(expect.stringMatching(/0026_org_licenses\.sql is not applied/), expect.anything());
+    expect(errors).toHaveBeenCalledWith(expect.stringMatching(/0026_org_licenses\.sql is not applied/));
     errors.mockRestore();
+    resetOrgLicenseSchemaCheck();
     // The rename was rolled back.
     expect((await getEntitlement(a.userId, a.workspace.id)).active).toBe(true);
+  });
+
+  it("mirrors a seat that outlasts the agent's own purchase after joining", () => {
+    const ownEnd = new Date(Date.now() + 5 * DAY).toISOString();
+    const seatEnd = new Date(Date.now() + 90 * DAY).toISOString();
+    const paid = { ...emptyBilling(), ...mirrorAccessFor("stripe"), currentPeriodEnd: ownEnd, introEndsAt: ownEnd };
+    const next = mirrorEntitlement(paid, { active: true, source: "org_license", currentPeriodEnd: seatEnd });
+    expect(next).toMatchObject({ status: "active", source: "org_license", currentPeriodEnd: seatEnd, introEndsAt: null });
+    // Nothing to change when the browser already matches the server.
+    expect(mirrorEntitlement(next!, { active: true, source: "org_license", currentPeriodEnd: seatEnd })).toBeNull();
+    expect(mirrorEntitlement(paid, { active: false, source: "none", currentPeriodEnd: null })).toBeNull();
+    // A beta code keeps its existing mirror and code.
+    const beta = mirrorEntitlement({ ...emptyBilling(), redeemedCode: "RSF-BETA-01" }, {
+      active: true,
+      source: "code",
+      currentPeriodEnd: null,
+    });
+    expect(beta).toMatchObject({ status: "code", source: "free_code", redeemedCode: "RSF-BETA-01" });
   });
 
   it("mirrors a brokerage seat in the browser as dated access", () => {

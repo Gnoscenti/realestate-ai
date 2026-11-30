@@ -30,6 +30,7 @@ import {
   hasAppAccess,
   hasFeedbackAccess,
   hasLifetimeAccess,
+  mirrorEntitlement,
   type BillingState,
 } from "@/lib/billing";
 import { useAppStore } from "@/lib/store";
@@ -215,6 +216,7 @@ type BrokerageSeat = { orgName: string; endsAt: string };
  * access; the brokerage's roster counts only agents who hold a seat.
  */
 function BrokerageSeatCard({ lifetime }: { lifetime: boolean }) {
+  const activateBilling = useAppStore((s) => s.activateBilling);
   // undefined while loading; "unavailable" when the server could not be asked.
   const [seat, setSeat] = useState<BrokerageSeat | null | undefined | "unavailable">(undefined);
   const [code, setCode] = useState("");
@@ -246,6 +248,10 @@ function BrokerageSeatCard({ lifetime }: { lifetime: boolean }) {
       const { joinMyBrokerageLicense } = await import("@/lib/billing/api");
       const result = await joinMyBrokerageLicense({ data: { code } });
       setSeat(result.entitlement.orgLicense);
+      // Keep the page's own access summary in step: a seat that outlasts the
+      // agent's own purchase becomes the reported grant and end date.
+      const next = mirrorEntitlement(useAppStore.getState().billing, result.entitlement);
+      if (next) activateBilling(next);
       setCode("");
       if (result.entitlement.orgLicense) {
         toast.success(`You joined ${result.entitlement.orgLicense.orgName}'s license.`);

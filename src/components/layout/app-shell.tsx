@@ -49,7 +49,7 @@ import { toast } from "sonner";
 import { IosTabBar } from "@/components/layout/ios-tab-bar";
 import { initNativeShell } from "@/lib/native";
 import { Paywall } from "@/components/billing/paywall";
-import { hasAppAccess, mirrorAccessFor } from "@/lib/billing";
+import { hasAppAccess, mirrorEntitlement } from "@/lib/billing";
 import { HoverHint } from "@/components/ui/hover-hint";
 import { BetaCommentDrawer } from "@/components/beta/beta-comment-drawer";
 import { syncNotificationBadges } from "@/lib/app-badge";
@@ -442,22 +442,8 @@ export function AppShell({ children }: { children: ReactNode }) {
           setServerAccess("active");
           // A brokerage seat is mirrored as "active" with the license end date,
           // never as "code", so the browser honors that end date too.
-          const fromOrg = entitlement.source === "org_license";
-          if (
-            !hasAppAccess(billing) ||
-            billing.currentPeriodEnd !== entitlement.currentPeriodEnd ||
-            (billing.source === "org_license") !== fromOrg
-          ) {
-            activateBilling({
-              ...billing,
-              ...mirrorAccessFor(entitlement.source),
-              currentPeriodEnd: entitlement.currentPeriodEnd,
-              introEndsAt: entitlement.source === "code" || fromOrg ? null : entitlement.currentPeriodEnd,
-              redeemedCode: fromOrg ? null : billing.redeemedCode,
-              activatedAt: billing.activatedAt || new Date().toISOString(),
-              isDemo: entitlement.source === "demo",
-            });
-          }
+          const next = mirrorEntitlement(billing, entitlement);
+          if (next) activateBilling(next);
         } else {
           setServerAccess("inactive");
           if (hasAppAccess(billing)) clearBilling();

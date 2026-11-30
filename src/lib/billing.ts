@@ -153,6 +153,34 @@ export function mirrorAccessFor(
   return { status: "trialing", source: "stripe_intro" };
 }
 
+/**
+ * The browser billing state after the server reports `entitlement`, or null
+ * when nothing needs to change. Shared by the app shell's access check and
+ * every place that grants access, so they can never mirror a grant differently.
+ */
+export function mirrorEntitlement(
+  billing: BillingState,
+  entitlement: { active: boolean; source: ServerAccessSource; currentPeriodEnd: string | null },
+  now: Date = new Date(),
+): BillingState | null {
+  if (!entitlement.active) return null;
+  const fromOrg = entitlement.source === "org_license";
+  const changed =
+    !hasAppAccess(billing) ||
+    billing.currentPeriodEnd !== entitlement.currentPeriodEnd ||
+    (billing.source === "org_license") !== fromOrg;
+  if (!changed) return null;
+  return {
+    ...billing,
+    ...mirrorAccessFor(entitlement.source),
+    currentPeriodEnd: entitlement.currentPeriodEnd,
+    introEndsAt: entitlement.source === "code" || fromOrg ? null : entitlement.currentPeriodEnd,
+    redeemedCode: fromOrg ? null : billing.redeemedCode,
+    activatedAt: billing.activatedAt || now.toISOString(),
+    isDemo: entitlement.source === "demo",
+  };
+}
+
 /** Has paid / code access to the product */
 export function hasAppAccess(b: BillingState | null | undefined): boolean {
   if (!b) return false;

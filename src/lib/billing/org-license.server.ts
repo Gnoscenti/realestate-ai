@@ -312,9 +312,8 @@ type SeatRow = { seat_id: string; license_id: string; org_name: string; ends_at:
 
 /** The workspace's open seat on a license that grants access right now, if any. */
 export async function activeOrgSeat(sql: Sql, workspaceId: string): Promise<OrgSeat | null> {
-  let rows: SeatRow[];
-  try {
-    rows = await sql.query<SeatRow>(
+  if (!(await orgLicenseSchemaAvailable(sql))) return null;
+  const rows = await sql.query<SeatRow>(
     `select s.id as seat_id, l.id as license_id, l.org_name, l.ends_at
        from org_license_seats s
        join org_licenses l on l.id = s.license_id
@@ -324,28 +323,42 @@ export async function activeOrgSeat(sql: Sql, workspaceId: string): Promise<OrgS
         and l.starts_at <= now()
         and l.ends_at > now()
       limit 1`,
-      [workspaceId],
-    );
-  } catch (error) {
-    if (!isMissingTable(error)) throw error;
-    warnMissingMigration(error);
-    return null;
-  }
+    [workspaceId],
+  );
   const row = rows[0];
   return row ? { seatId: row.seat_id, licenseId: row.license_id, orgName: row.org_name, endsAt: iso(row.ends_at) } : null;
 }
 
+// Once the tables exist they stay, so a positive check is cached per process.
+let orgLicenseSchemaReady = false;
+let warnedMissingSchema = false;
+
 /**
- * True when migration 0026 has not been applied yet (Postgres 42P01). Reads
- * treat that as "no brokerage seat" so a deploy that runs ahead of its
- * migration takes away brokerage access only, never every user's access.
+ * Whether migration 0026 has been applied. A deploy that runs ahead of its
+ * migration must take away brokerage access only, never every user's access.
+ * `to_regclass` never raises, so this is safe inside a caller's transaction,
+ * where a failed query (42P01) would abort everything that follows.
  */
-function isMissingTable(error: unknown): boolean {
-  return Boolean(error && typeof error === "object" && (error as { code?: unknown }).code === "42P01");
+async function orgLicenseSchemaAvailable(sql: Sql): Promise<boolean> {
+  if (orgLicenseSchemaReady) return true;
+  const [row] = await sql.query<{ ready: boolean }>(
+    "select (to_regclass('org_licenses') is not null and to_regclass('org_license_seats') is not null) as ready",
+  );
+  if (row?.ready) {
+    orgLicenseSchemaReady = true;
+    return true;
+  }
+  if (!warnedMissingSchema) {
+    warnedMissingSchema = true;
+    console.error("org-license: migration 0026_org_licenses.sql is not applied; brokerage seats are unavailable");
+  }
+  return false;
 }
 
-function warnMissingMigration(error: unknown): void {
-  console.error("org-license: migration 0026_org_licenses.sql is not applied; brokerage seats are unavailable", error);
+/** Test hook: forget the cached schema check so a test can simulate a missing migration. */
+export function resetOrgLicenseSchemaCheck(): void {
+  orgLicenseSchemaReady = false;
+  warnedMissingSchema = false;
 }
 
 function isUniqueViolation(error: unknown): boolean {
@@ -378,6 +391,8 @@ export async function redeemOrgLicenseSeat(
   sql: Sql,
   input: { code: string; workspaceId: string; userId: string },
 ): Promise<OrgSeat | null> {
+  // Before migration 0026 no brokerage code exists, so treat it as unknown.
+  if (!(await orgLicenseSchemaAvailable(sql))) return null;
   try {
     return await sql.transaction(async (tx): Promise<OrgSeat | null> => {
       const licenses = await tx.query<{
@@ -500,11 +515,6 @@ export async function redeemOrgLicenseSeat(
     }
     // The one-open-seat-per-workspace index caught a concurrent redemption.
     if (isUniqueViolation(error)) throw new OrgLicenseError("This workspace already has a brokerage seat.");
-    // Before migration 0026 no brokerage code exists, so treat it as unknown.
-    if (isMissingTable(error)) {
-      warnMissingMigration(error);
-      return null;
-    }
     throw error;
   }
 }
