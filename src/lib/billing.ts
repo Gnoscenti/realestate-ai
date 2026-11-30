@@ -78,7 +78,9 @@ export type AccessSource =
   | "stripe_intro"
   | "stripe_active"
   | "demo_checkout"
-  | "free_code";
+  | "free_code"
+  /** A seat on a brokerage license; ends on the license end date. */
+  | "org_license";
 
 export type SubscriptionStatus =
   | "none"
@@ -132,6 +134,23 @@ export function normalizeCode(raw: string): string {
 export function findFreeCode(raw: string) {
   const n = normalizeCode(raw);
   return FREE_ACCESS_CODES.find((c) => c.code === n) ?? null;
+}
+
+/** Where the server says access comes from (see entitlement.server.ts). */
+export type ServerAccessSource = "none" | "stripe" | "demo" | "code" | "org_license";
+
+/**
+ * How a server grant is mirrored in the browser. A brokerage seat is mirrored
+ * as dated "active" access, never as "code", which the browser treats as
+ * open-ended.
+ */
+export function mirrorAccessFor(
+  source: ServerAccessSource,
+): Pick<BillingState, "status" | "source"> {
+  if (source === "code") return { status: "code", source: "free_code" };
+  if (source === "org_license") return { status: "active", source: "org_license" };
+  if (source === "demo") return { status: "trialing", source: "demo_checkout" };
+  return { status: "trialing", source: "stripe_intro" };
 }
 
 /** Has paid / code access to the product */

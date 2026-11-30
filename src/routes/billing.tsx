@@ -1,12 +1,18 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
+import { useEffect, useState } from "react";
 import {
+  Building2,
   CheckCircle2,
   LayoutDashboard,
+  Loader2,
   MessageSquare,
   Phone,
   Ticket,
 } from "lucide-react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import {
   Card,
   CardContent,
@@ -56,6 +62,7 @@ function usesBetaCode(billing: BillingState): boolean {
 
 /** How this workspace got its access, in the customer's words. */
 function accessSummary(billing: BillingState): string {
+  if (billing.source === "org_license") return "Provided through your brokerage's license.";
   if (usesBetaCode(billing)) {
     return billing.redeemedCode
       ? `Unlocked with beta code ${billing.redeemedCode}.`
@@ -129,9 +136,11 @@ function BillingPage() {
               Access ends on{" "}
               <span className="text-[var(--color-fg)]">{formatDate(endsOn)}</span>
               .{" "}
-              {betaCode
-                ? "Beta access does not renew on its own."
-                : `It does not renew on its own. You can buy another ${INTRO_DAYS} days when it ends.`}
+              {billing.source === "org_license"
+                ? "Your brokerage's license sets this date. Ask your brokerage about renewal."
+                : betaCode
+                  ? "Beta access does not renew on its own."
+                  : `It does not renew on its own. You can buy another ${INTRO_DAYS} days when it ends.`}
             </p>
           )}
           {betaCode && (
@@ -172,6 +181,8 @@ function BillingPage() {
         </CardContent>
       </Card>
 
+      <BrokerageSeatCard lifetime={lifetime} />
+
       {/* The workspace price above never renews, but the optional phone
           add-on does. Saying so here keeps "nothing renews" accurate. */}
       <Card>
@@ -192,5 +203,129 @@ function BillingPage() {
         </CardContent>
       </Card>
     </div>
+  );
+}
+
+type BrokerageSeat = { orgName: string; endsAt: string };
+
+/**
+ * The brokerage seat this workspace holds, or a way to join one. An agent who
+ * already has access of their own never sees the paywall's code field, so this
+ * is where they enter their brokerage's code. Joining never changes their own
+ * access; the brokerage's roster counts only agents who hold a seat.
+ */
+function BrokerageSeatCard({ lifetime }: { lifetime: boolean }) {
+  // undefined while loading; "unavailable" when the server could not be asked.
+  const [seat, setSeat] = useState<BrokerageSeat | null | undefined | "unavailable">(undefined);
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void import("@/lib/billing/api")
+      .then(({ getMyAccess }) => getMyAccess())
+      .then((entitlement) => {
+        if (active) setSeat(entitlement.orgLicense);
+      })
+      .catch(() => {
+        if (active) setSeat("unavailable");
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  if (seat === undefined || seat === "unavailable") return null;
+
+  const onJoin = async () => {
+    if (!code.trim() || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const { joinMyBrokerageLicense } = await import("@/lib/billing/api");
+      const result = await joinMyBrokerageLicense({ data: { code } });
+      setSeat(result.entitlement.orgLicense);
+      setCode("");
+      if (result.entitlement.orgLicense) {
+        toast.success(`You joined ${result.entitlement.orgLicense.orgName}'s license.`);
+      }
+    } catch (failure) {
+      setError(
+        failure instanceof Error && failure.message
+          ? failure.message
+          : "That code did not work. Check spelling and try again.",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2 text-base">
+          <Building2 aria-hidden="true" className="h-4 w-4 text-[var(--color-primary)]" />
+          Brokerage license
+        </CardTitle>
+        <CardDescription>
+          {seat
+            ? `You hold a seat on ${seat.orgName}'s license until ${formatDate(seat.endsAt)}.`
+            : "If your brokerage gave you a code, enter it to join its license."}
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3 text-sm text-[var(--color-fg-muted)]">
+        {seat ? (
+          <p data-testid="brokerage-seat-note">
+            Your brokerage manages this seat. If it ends, you keep your workspace
+            {lifetime ? " and your own lifetime access is not affected." : "."}
+          </p>
+        ) : (
+          <>
+            <p>Your own access stays as it is.</p>
+            <div className="flex flex-col gap-2 sm:flex-row">
+              <div className="flex-1">
+                <Label htmlFor="brokerage-code" className="sr-only">
+                  Brokerage code
+                </Label>
+                <Input
+                  id="brokerage-code"
+                  value={code}
+                  onChange={(event) => {
+                    setCode(event.target.value.toUpperCase());
+                    setError(null);
+                  }}
+                  placeholder="Brokerage code"
+                  className="h-11 font-mono text-base tracking-wide"
+                  autoCapitalize="characters"
+                  autoCorrect="off"
+                  autoComplete="off"
+                  spellCheck={false}
+                  aria-invalid={error ? true : undefined}
+                  aria-describedby={error ? "brokerage-code-error" : undefined}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") void onJoin();
+                  }}
+                />
+              </div>
+              <Button
+                variant="secondary"
+                className="min-h-[44px] sm:min-w-[120px]"
+                disabled={busy || !code.trim()}
+                onClick={() => void onJoin()}
+              >
+                {busy && <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" />}
+                {busy ? "Checking…" : "Join license"}
+              </Button>
+            </div>
+            {error && (
+              <p id="brokerage-code-error" role="alert" className="text-sm text-[var(--color-danger)]">
+                {error}
+              </p>
+            )}
+          </>
+        )}
+      </CardContent>
+    </Card>
   );
 }
