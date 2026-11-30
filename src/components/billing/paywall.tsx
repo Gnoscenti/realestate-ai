@@ -20,6 +20,7 @@ import {
   emptyBilling,
   formatMoney,
   INTRO_PRICE_CENTS,
+  mirrorAccessFor,
 } from "@/lib/billing";
 import { useAppStore } from "@/lib/store";
 import { confirmCheckout, startCheckout } from "@/lib/checkout";
@@ -179,20 +180,26 @@ export function Paywall({ agentName, onAccessGranted, footer }: Props) {
       // never holds the code list.
       const { redeemMyAccessCode } = await import("@/lib/billing/api");
       const res = await redeemMyAccessCode({ data: { code } });
+      // Mirror whichever grant the server reports. A brokerage code is never
+      // kept in the browser, and a brokerage seat keeps its end date.
+      const brokerage = res.kind === "brokerage" ? res.entitlement.orgLicense : null;
       activateBilling({
-        status: "code",
-        source: "free_code",
+        ...mirrorAccessFor(res.entitlement.source),
         introEndsAt: null,
         currentPeriodEnd: res.entitlement.currentPeriodEnd,
         stripeCustomerId: null,
         stripeSubscriptionId: null,
         lastCheckoutSessionId: null,
-        redeemedCode: res.code,
+        redeemedCode: res.kind === "brokerage" ? null : res.code,
         activatedAt: new Date().toISOString(),
         isDemo: false,
       });
       onAccessGranted?.();
-      toast.success("Code accepted. Your workspace is unlocked.");
+      toast.success(
+        brokerage
+          ? `Code accepted. Your seat on ${brokerage.orgName}'s license is active.`
+          : "Code accepted. Your workspace is unlocked.",
+      );
       setCode("");
     } catch (error) {
       // Shown beside the field, where the fix happens, instead of in a toast
@@ -294,7 +301,7 @@ export function Paywall({ agentName, onAccessGranted, footer }: Props) {
         <div className="surface-card mt-4 p-5">
           <div className="mb-3 flex items-center gap-2 text-sm font-medium text-[var(--color-fg)]">
             <Ticket aria-hidden="true" className="h-4 w-4 text-[var(--color-warning)]" />
-            Have a free beta code?
+            Have a beta or brokerage code?
           </div>
           <p className="mb-3 text-xs text-[var(--color-fg-muted)]">
             Enter it to unlock the full workspace at no charge. Beta testers can
@@ -303,7 +310,7 @@ export function Paywall({ agentName, onAccessGranted, footer }: Props) {
           <div className="flex flex-col gap-2 sm:flex-row">
             <div className="flex-1">
               <Label htmlFor="access-code" className="sr-only">
-                Beta code
+                Beta or brokerage code
               </Label>
               <Input
                 id="access-code"
