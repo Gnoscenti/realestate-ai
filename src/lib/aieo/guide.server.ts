@@ -26,11 +26,15 @@ export function readRealTrendsRanking(input: GuideInput, url: string, text: stri
   const location = text.match(/Location\s+(.{2,160}?)\s+Country\s/i)?.[1]?.trim();
   const city = input.area.split(",")[0].trim();
   if (!location || normalize(location.split(",")[0]) !== normalize(city)) return null;
-  const block = text.match(/RealTrends Verified Performance\s+Based On\s+(20\d{2})\s+Sales Data\s+Sides\s+([\d,]+)\s+Volume\s+\$([\d.,]+)M\b([\s\S]{0,500}?)(?:Awards|$)/i);
-  if (!block) return null;
-  const cityRank = block[4].match(/\bCity\s+Volume Rank\s+[\d,-]+\s+Sides Rank\s+(\d+)\b/i);
+  const block = text.match(/RealTrends Verified Performance\s+Based On\s+(20\d{2})\s+Sales Data\s+Sides\s+([\d,]+)\s+Volume\s+\$([\d.,]+)M\b/i);
+  if (!block || block.index === undefined) return null;
+  const afterVolume = block.index + block[0].length;
+  const ranks = text.slice(afterVolume).split(/\b(?:Awards|Market Update|RealTrends Verified Performance)\b/i, 1)[0];
+  const cityRank = ranks.match(/\bCity\s+Volume Rank\s+(?:[\d,]+|-)\s+Sides Rank\s+(\d+)(?=\s|$)/i);
+  // Check the complete token before applying the window: a truncated "12" must never become rank 1.
+  if (!cityRank || cityRank.index === undefined || cityRank.index + cityRank[0].length > 500) return null;
   const year = Number(block[1]), sides = Number(block[2].replaceAll(",", ""));
-  const rank = Number(cityRank?.[1]);
+  const rank = Number(cityRank[1]);
   if (year > new Date().getUTCFullYear() || !Number.isSafeInteger(sides) || sides < 1 || !Number.isSafeInteger(rank) || rank < 1) return null;
   return { year, city: location.split(",")[0].trim(), sides, citySidesRank: rank, volumeMillions: Number(block[3].replaceAll(",", "")), url };
 }

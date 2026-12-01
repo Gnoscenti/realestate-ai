@@ -4,6 +4,7 @@ import { requireWorkspaceAccess } from "@/lib/workspaces/repository.server";
 import { readResponseText, safeFetch } from "@/lib/safe-outbound-url.server";
 import { expertiseSourceSchema, normalizeEvidenceText, suggestExpertisePassages, type ExpertiseEvidence, type PageObservation, type ExpertiseSource } from "./expertise";
 import { nameAppears } from "./evaluate";
+import { restoreRealTrendsRankFields } from "../realtrends-rank-fields.server";
 import type { VisibilitySubject } from "./basket";
 
 const digest = (s: string) => createHash("sha256").update(s).digest("hex");
@@ -83,7 +84,11 @@ export async function fetchPublicPage(url:string) {
       await response.body?.cancel();
       throw new PublicPageError("not_html","Use an HTML or text page");
     }
-    const text=visiblePageText(await readResponseText(response,1024*1024)).slice(0,40000);
+    const html = await readResponseText(response, 1024 * 1024);
+    const realTrendsProfile = finalUrl.protocol === "https:" &&
+      /^(?:www\.)?realtrends\.com$/i.test(finalUrl.hostname) &&
+      finalUrl.pathname.startsWith("/agent-profile/");
+    const text = visiblePageText(realTrendsProfile ? restoreRealTrendsRankFields(html) : html).slice(0, 40000);
     if(looksLikeAccessChallenge(text)) throw new PublicPageError("blocked","The site served a bot-check page instead of the profile.");
     if(text.length<40) throw new PublicPageError("no_text","No usable public text was returned; JavaScript-only pages need a text-accessible version.");
     return {text,url:finalUrl.toString()};
