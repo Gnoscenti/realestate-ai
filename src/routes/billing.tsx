@@ -181,8 +181,9 @@ function BillingPage() {
             Voice Assistant add-on
           </CardTitle>
           <CardDescription>
-            Invited solo-agent beta. $23/month includes 200 inbound AI minutes.
-            New calls pause at the limit. No overages.
+            The invited solo-agent beta is billed separately each month.
+            $23/month includes 200 inbound AI minutes. New calls pause at the
+            limit. No overages.
           </CardDescription>
         </CardHeader>
         <CardContent>
