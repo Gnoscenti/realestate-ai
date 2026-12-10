@@ -1407,7 +1407,7 @@ Session15 PR51 convergence: reproduced a duplicate `voice_webhook_events_attempt
 Preserve free/basic and paid/full source-qualified instructional guides, including public ranking scope/year and contradiction warnings; no MLS prerequisite or guaranteed ranking uplift. Keep Social Desk/sandbox behavior from the verified release.
 ### Blocker register
 - Automatic main deployments need required checks before production aliasing, plus explicit migration order. Prefer native Vercel Deployment Checks per official docs/skill; inspect actual dashboard and available API support.
-- Voice checkout configuration requires access to the existing Stripe account, approved $79 USD/month price with200minutes, and the actual endpoint signing secret. Never invent whsec or disable signature validation.
+- Voice checkout requires the approved $23 USD monthly price for 200 inbound AI minutes and a tested signed webhook. New calls pause at the limit with no overages.
 ### Decisions made and why
 - User authorizes restoring automated deployment after checks, payment configuration, normal merge preserving newer main, fresh backup/guarded migrations, staged production --skip-domain and promotion of the same artifact. Current hosted DB/auth configuration is to be preserved.
 - Use native Git builds plus Deployment Checks when possible; avoid moving production credentials into GitHub unnecessarily. Required CI/security remain enforced.

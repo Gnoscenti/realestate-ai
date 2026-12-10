@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { getSql, type Sql } from "@/lib/db";
-import { requireWorkspaceAccess } from "@/lib/workspaces/repository.server";
+import { personalWorkspaceId, requireWorkspaceAccess } from "@/lib/workspaces/repository.server";
 import {
   voicePromptCustomizationSchema,
   voicePromptInputSchema,
@@ -43,18 +43,20 @@ function toAssistant(row: AssistantRow): VoiceAssistantRecord {
   };
 }
 
+export async function requireSoloVoiceWorkspace(userId: string, workspaceId: string, sql: Sql) {
+  if (workspaceId !== personalWorkspaceId(userId)) throw new Error("Workspace not found");
+  const workspace = await requireWorkspaceAccess(userId, workspaceId, ["owner"], sql);
+  if (workspace.kind !== "personal") throw new Error("Workspace not found");
+  return workspace;
+}
+
 export async function ensureVoiceAssistantDraft(
   userId: string,
   workspaceId: string,
   sqlOverride?: Sql,
 ): Promise<VoiceAssistantRecord> {
   const sql = sqlOverride ?? (await getSql());
-  const workspace = await requireWorkspaceAccess(
-    userId,
-    workspaceId,
-    ["owner", "admin"],
-    sql,
-  );
+  const workspace = await requireSoloVoiceWorkspace(userId, workspaceId, sql);
   const id = `voice_${randomUUID()}`;
   const provisioningIdentity = `voice_identity_${randomUUID()}`;
   const rows = await sql.query<AssistantRow>(

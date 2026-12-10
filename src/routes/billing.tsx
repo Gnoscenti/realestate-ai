@@ -181,8 +181,8 @@ function BillingPage() {
             Voice Assistant add-on
           </CardTitle>
           <CardDescription>
-            Optional and billed separately each month. Its price, usage and
-            setup are on the Voice Assistant page.
+            Invited solo-agent beta. $23/month includes 200 inbound AI minutes.
+            New calls pause at the limit. No overages.
           </CardDescription>
         </CardHeader>
         <CardContent>

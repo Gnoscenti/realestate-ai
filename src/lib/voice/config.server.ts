@@ -91,6 +91,11 @@ export function getVoiceEnvironment(): VoiceEnvironment {
   };
 }
 
+export function getVoiceAdmissionWebhookUrl(): string {
+  const origin = httpsOrigin(required("VOICE_WEBHOOK_BASE_URL"), "VOICE_WEBHOOK_BASE_URL");
+  return `${origin}/api/webhooks/retell?admission=1`;
+}
+
 /** The webhook receiver uses the key marked for webhook verification in Retell. */
 export function getRetellWebhookApiKey(): string {
   return required("RETELL_WEBHOOK_API_KEY");

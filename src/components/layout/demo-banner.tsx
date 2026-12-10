@@ -15,8 +15,8 @@ export function DemoBanner() {
       <p className="min-w-0 flex-1 truncate leading-snug sm:whitespace-normal">
         <span className="font-semibold text-[var(--color-primary)]">Demo mode · sample data.</span>{" "}
         <span className="hidden sm:inline">
-          Look around freely. Nothing is saved to an account, and AI drafting, live
-          market data and phone setup need a free account.
+          Explore sample data here. AI drafting and live market data require an
+          account. The missed-call assistant is available by invitation.
         </span>
       </p>
       <div className="flex shrink-0 gap-1 sm:gap-2">

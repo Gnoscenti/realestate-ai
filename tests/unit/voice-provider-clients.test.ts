@@ -13,6 +13,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 describe("Retell voice runtime", () => {
   it("creates and publishes an inbound-only agent with post-call extraction", async () => {
     const requests: Array<{ url: string; init: RequestInit; body: any }> = [];
+    let published = false;
     const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const body = init?.body ? JSON.parse(String(init.body)) : null;
@@ -26,10 +27,11 @@ describe("Retell voice runtime", () => {
       if (url.endsWith("/create-agent")) {
         return jsonResponse({ agent_id: "agent_1", version: 0 });
       }
-      if (url.endsWith("/get-agent-versions/agent_1")) {
-        return jsonResponse([]);
+      if (url.endsWith("/get-agent/agent_1?version=0")) {
+        return jsonResponse({ agent_id: "agent_1", version: 0, is_published: published });
       }
       if (url.endsWith("/publish-agent-version/agent_1")) {
+        published = true;
         return new Response(null, { status: 200 });
       }
       throw new Error(`Unexpected URL ${url}`);
@@ -57,10 +59,12 @@ describe("Retell voice runtime", () => {
       ...llm,
       agentMarker: "cloud-realtor:voice_identity_workspace_1",
     });
-    await runtime.publishAgentVersion({
+    const version = {
       ...agent,
       versionDescription: "Production",
-    });
+    };
+    await runtime.publishAgentVersion(version);
+    await runtime.publishAgentVersion(version);
 
     expect({ ...llm, ...agent }).toEqual({
       providerAgentId: "agent_1",
@@ -72,9 +76,13 @@ describe("Retell voice runtime", () => {
       "/create-retell-llm",
       "/v2/list-agents",
       "/create-agent",
-      "/get-agent-versions/agent_1",
+      "/get-agent/agent_1",
       "/publish-agent-version/agent_1",
+      "/get-agent/agent_1",
     ]);
+    expect(requests[0]?.body.model_config).toEqual({
+      type: "cascading", primary: { model: "gpt-4.1-mini" }, temperature: 0,
+    });
     expect(requests[0]?.body.general_tools).toEqual([
       expect.objectContaining({ type: "end_call" }),
     ]);
@@ -85,7 +93,10 @@ describe("Retell voice runtime", () => {
     const agentPayload = requests[2]?.body;
     expect(agentPayload.data_storage_setting).toBe("basic_attributes_only");
     expect(agentPayload.signed_url_expiration_ms).toBe(600_000);
-    expect(agentPayload).not.toHaveProperty("data_storage_retention_days");
+    expect(agentPayload.data_storage_retention_days).toBe(90);
+    expect(agentPayload.handbook_config).toEqual({
+      ai_disclosure: {}, scope_boundaries: {}, high_empathy: {},
+    });
     expect(agentPayload.webhook_events).toEqual([
       "call_started",
       "call_ended",
@@ -97,6 +108,9 @@ describe("Retell voice runtime", () => {
       "callback_urgency",
       "recording_consent",
     ]);
+      const consent = agentPayload.post_call_analysis_data.find((entry: { name: string }) => entry.name === "recording_consent");
+      expect(consent.description).toContain("both recording and transcription before intake");
+      expect(consent.description).toContain("later withdrawal");
     expect(JSON.stringify(requests)).not.toContain("outbound_call");
     expect(JSON.stringify(requests)).not.toContain("send_sms");
   });
@@ -148,7 +162,7 @@ describe("Retell voice runtime", () => {
     });
   });
 
-  it("binds only an inbound voice agent and clears every outbound/SMS binding", async () => {
+  it("requires signed admission with no static fallback or outbound/SMS binding", async () => {
     let payload: any = null;
     const fetchImpl = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       payload = JSON.parse(String(init?.body));
@@ -157,6 +171,7 @@ describe("Retell voice runtime", () => {
     const runtime = new RetellVoiceRuntime({
       apiKey: "retell-secret",
       voiceId: "unused",
+      inboundWebhookUrl: "https://example.test/api/webhooks/retell?admission=1",
       fetchImpl: fetchImpl as typeof fetch,
     });
 
@@ -167,9 +182,8 @@ describe("Retell voice runtime", () => {
       nickname: "Cloud Realtor",
     });
 
-    expect(payload.inbound_agents).toEqual([
-      { agent_id: "agent_1", agent_version: "latest_published", weight: 1 },
-    ]);
+    expect(payload.inbound_agents).toEqual([]);
+    expect(payload.inbound_webhook_url).toBe("https://example.test/api/webhooks/retell?admission=1");
     expect(payload.outbound_agents).toEqual([]);
     expect(payload.inbound_sms_agents).toEqual([]);
     expect(payload.outbound_sms_agents).toEqual([]);
@@ -250,7 +264,8 @@ describe("Twilio SIP provisioning", () => {
         throw new TypeError("connection reset after purchase");
       }
       if (url.endsWith("/Trunks/TK1") && method === "GET") {
-        return jsonResponse({ sid: "TK1", domain_name: "cloud.pstn.twilio.com" });
+        return jsonResponse({ sid: "TK1", domain_name: "cloud.pstn.twilio.com",
+          transfer_mode: "disable-all", recording: { mode: "do-not-record" } });
       }
       if (url.includes("/OriginationUrls?")) {
         return jsonResponse({ origination_urls: [] });
@@ -289,5 +304,49 @@ describe("Twilio SIP provisioning", () => {
     });
     expect(requests.at(-1)?.body).toBe("TrunkSid=TK1");
     expect(requests.some((entry) => /Calls|Messages/.test(entry.url))).toBe(false);
+  });
+
+  it("requires review after an ambiguous purchase that inventory cannot confirm", async () => {
+    const telephony = new TwilioTelephonyProvider({
+      accountSid: "AC1", username: "SK1", password: "test",
+      fetchImpl: async (_url, init) => {
+        if (init?.method === "POST") throw new Error("Timed out");
+        return jsonResponse({ incoming_phone_numbers: [] });
+      },
+    });
+    await expect(telephony.reserveLocalNumber({
+      areaCode: "858", country: "US", idempotencyKey: "fixture-858",
+    })).rejects.toMatchObject({ code: "AMBIGUOUS_PROVIDER_MUTATION" });
+  });
+
+  it("only reads Twilio inventory after an interrupted purchase", async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse({ incoming_phone_numbers: [] }));
+    const telephony = new TwilioTelephonyProvider({
+      accountSid: "AC1", username: "SK1", password: "test", fetchImpl,
+    });
+    await expect(telephony.reserveLocalNumber({
+      areaCode: "858", country: "US", idempotencyKey: "interrupted", reconcileOnly: true,
+    })).rejects.toMatchObject({ code: "AMBIGUOUS_PROVIDER_MUTATION" });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).toHaveBeenCalledWith(expect.stringContaining("FriendlyName="), expect.objectContaining({ method: "GET" }));
+  });
+
+  it.each([
+    { sip_url: "sip:sip.retellai.com", enabled: false },
+    { sip_url: "sip:third-party.example", enabled: true },
+  ])("does not attach numbers to a disabled or foreign route", async origin => {
+    const fetchImpl = vi.fn(async (url: RequestInfo | URL) => jsonResponse(
+      String(url).includes("/OriginationUrls?")
+        ? { origination_urls: [{ sid: "OU1", ...origin }] }
+        : { sid: "TK1", domain_name: "example.pstn.twilio.com",
+            recording: { mode: "do-not-record" }, transfer_mode: "disable-all" },
+    ));
+    const telephony = new TwilioTelephonyProvider({
+      accountSid: "AC1", username: "SK1", password: "test", trunkSid: "TK1", fetchImpl,
+    });
+    await expect(telephony.configureRetellSipRouting({
+      phoneNumberSid: "PN1", retellSipUri: "sip:sip.retellai.com",
+    })).rejects.toThrow(/route/);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 });

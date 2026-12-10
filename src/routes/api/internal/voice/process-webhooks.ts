@@ -7,14 +7,14 @@ import {
 } from "@/lib/voice/maintenance.server";
 import { processVoiceProvisioningBatch } from "@/lib/voice/provisioning.server";
 import { drainPendingVoiceStripePolicies } from "@/lib/voice/billing.server";
+import { countOverdueVoiceCalls, reportVoiceOperationalEvent } from "@/lib/voice/monitoring.server";
 
-async function safeRun<T>(work: () => Promise<T>): Promise<T | { error: string }> {
+async function safeRun<T>(operation: string, work: () => Promise<T>): Promise<T | { error: true }> {
   try {
     return await work();
-  } catch (error) {
-    return {
-      error: error instanceof Error ? error.message.slice(0, 500) : "Worker failed",
-    };
+  } catch {
+    await reportVoiceOperationalEvent("call_processing_error", { operation });
+    return { error: true };
   }
 }
 
@@ -24,17 +24,25 @@ async function runWebhookProcessor(request: Request): Promise<Response> {
   } catch {
     return Response.json({ error: "Unauthorized" }, { status: 401 });
   }
-  // Daily cron is a safety net compatible with Vercel Hobby. The UI advances
-  // provisioning one durable provider step at a time through the authenticated
-  // server function, so activation does not wait for this maintenance run.
-  const provisioning = await safeRun(() => processVoiceProvisioningBatch());
-  const webhooks = await safeRun(() => processVoiceWebhookBatch());
-  const stripePolicies = await safeRun(() => drainPendingVoiceStripePolicies());
-  const policies = await safeRun(() => reconcileVoicePolicies());
-  const retention = await safeRun(() => sweepVoiceRetention());
+  const provisioning = await safeRun("provisioning_worker", () => processVoiceProvisioningBatch());
+  const webhooks = await safeRun("retell_worker", () => processVoiceWebhookBatch());
+  const stripePolicies = await safeRun("stripe_worker", () => drainPendingVoiceStripePolicies());
+  const policies = await safeRun("policy_worker", () => reconcileVoicePolicies());
+  const retention = await safeRun("retention_worker", () => sweepVoiceRetention());
+  const overdueCalls = await safeRun("call_completion_monitor", () => countOverdueVoiceCalls());
+  const failed =
+    "error" in provisioning || provisioning.deadLettered > 0 ||
+    "error" in webhooks || webhooks.deadLettered > 0 || webhooks.quarantined > 0 ||
+    "error" in stripePolicies || stripePolicies.pending > 0 ||
+    "error" in policies || policies.failed > 0 ||
+    "error" in retention || retention.providerDeletesFailed > 0 || overdueCalls !== 0;
+  if (failed) {
+    await reportVoiceOperationalEvent("call_processing_error", { operation: "maintenance_degraded" });
+  }
   return Response.json({
-    provisioning, webhooks, stripePolicies, policies, retention,
+    provisioning, webhooks, stripePolicies, policies, retention, overdueCalls,
   }, {
+    status: failed ? 503 : 200,
     headers: { "cache-control": "no-store" },
   });
 }

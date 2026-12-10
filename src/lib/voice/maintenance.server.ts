@@ -1,5 +1,6 @@
 import { getSql, type Sql } from "@/lib/db";
 import { getRetellRuntimeApiKey } from "./config.server";
+import { reportVoiceOperationalEvent } from "./monitoring.server";
 import { getVoiceAllowanceStatus } from "./policy.server";
 import type { VoiceRuntimeProvider } from "./providers.server";
 import { RetellVoiceRuntime } from "./retell.server";
@@ -262,6 +263,9 @@ async function reconcileOneWorkspace(
           result.paused = rows.some(
             (row) => row.assistant_status !== "draft" && row.assistant_status !== "paused",
           ) ? 1 : 0;
+          if (allowance.state === "allowance_exhausted" && result.paused) {
+            await reportVoiceOperationalEvent("usage_limit_pause", { workspaceId, operation: "pause_inbound" });
+          }
           return result;
         }
 
@@ -422,7 +426,9 @@ export async function sweepVoiceRetention(
         and (transcript is not null or provider_recording_url is not null
           or from_number is not null or caller_name is not null
           or callback_number is not null
-          or appointment_time is not null or urgency is not null or summary is not null)
+          or appointment_time is not null or appointment_time_raw is not null
+          or private_recording_key is not null or provider_recording_expires_at is not null
+          or urgency is not null or summary is not null)
       returning id`,
   );
   const recordings = await sql.query<{ id: string }>(
@@ -430,7 +436,8 @@ export async function sweepVoiceRetention(
         set provider_recording_url = null, provider_recording_expires_at = null,
             updated_at = now()
       where provider_recording_url is not null
-        and (provider_recording_expires_at <= now() or audio_delete_after <= now())
+        and (provider_recording_expires_at is null or provider_recording_expires_at <= now()
+          or audio_delete_after is null or audio_delete_after <= now())
       returning id`,
   );
   const transcripts = await sql.query<{ id: string }>(
@@ -439,10 +446,10 @@ export async function sweepVoiceRetention(
             callback_number = null,
             appointment_time = null, appointment_time_raw = null,
             urgency = null, summary = null, updated_at = now()
-      where transcript_delete_after <= now()
+      where coalesce(transcript_delete_after, created_at + interval '90 days') <= now()
         and (transcript is not null or from_number is not null
           or caller_name is not null
-          or callback_number is not null or appointment_time is not null
+          or callback_number is not null or appointment_time is not null or appointment_time_raw is not null
           or urgency is not null or summary is not null)
       returning id`,
   );
@@ -484,6 +491,19 @@ export async function sweepVoiceRetention(
     `delete from voice_webhook_events
       where delete_after is not null and delete_after <= now()
       returning id`,
+  );
+  // Admissions are short-lived operational evidence. Deleting a reservation
+  // in the current period could allow a second call to use the same seconds.
+  await sql.query(
+    `delete from voice_call_admissions d
+      where d.admitted_at < now() - interval '90 days'
+        and not exists (select 1 from voice_setup_checklists s join voice_calls c
+          on c.workspace_id = s.workspace_id and c.id = s.verified_call_id
+          where s.workspace_id = d.workspace_id and s.ready_at is not null
+            and c.retell_call_id = d.provider_call_id)
+        and not exists (select 1 from workspace_entitlements e
+          where e.workspace_id = d.workspace_id and e.product = 'voice_assistant'
+            and d.admitted_at >= e.current_period_start and now() < e.current_period_end)`,
   );
   return {
     privacyRedacted: privacy.length,

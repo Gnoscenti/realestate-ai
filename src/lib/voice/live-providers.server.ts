@@ -1,4 +1,4 @@
-import { getVoiceEnvironment } from "./config.server";
+import { getVoiceAdmissionWebhookUrl, getVoiceEnvironment } from "./config.server";
 import { RetellVoiceRuntime } from "./retell.server";
 import { TwilioTelephonyProvider } from "./twilio.server";
 
@@ -10,6 +10,7 @@ export function createLiveVoiceProviders() {
       apiKey: env.retellApiKey,
       voiceId: env.retellVoiceId,
       model: env.retellModel,
+      inboundWebhookUrl: getVoiceAdmissionWebhookUrl(),
     }),
     telephony: new TwilioTelephonyProvider({
       accountSid: env.twilioAccountSid,

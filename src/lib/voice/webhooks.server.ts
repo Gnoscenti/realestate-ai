@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { getSql, type Sql } from "@/lib/db";
+import { reportVoiceOperationalEvent } from "./monitoring.server";
 import type {
   NormalizedVoiceWebhook,
   VoiceRuntimeProvider,
@@ -45,10 +46,18 @@ function consent(value: unknown): "accepted" | "declined" | "unknown" {
 }
 
 function payloadConsent(payload: unknown) {
-  const call = asObject(asObject(payload)?.call);
+  const envelope = asObject(payload);
+  if (envelope?.event !== "call_analyzed") return "unknown";
+  const call = asObject(envelope.call);
   const analysis = asObject(call?.call_analysis);
   const custom = asObject(analysis?.custom_analysis_data);
   return consent(custom?.recording_consent);
+}
+
+function outsideInboundPhoneScope(payload: unknown) {
+  const call = asObject(asObject(payload)?.call);
+  return (call?.direction !== undefined && call.direction !== "inbound") ||
+    (call?.call_type !== undefined && call.call_type !== "phone_call");
 }
 
 /**
@@ -62,6 +71,8 @@ function redactRetellContent(payload: unknown): unknown {
   if (!envelope || !call) return { redacted: true };
   const keep = [
     "call_id",
+    "call_type",
+    "direction",
     "agent_id",
     "to_number",
     "call_status",
@@ -82,7 +93,7 @@ function redactRetellContent(payload: unknown): unknown {
 }
 
 export function privacyFilterRetellPayload(payload: unknown): unknown {
-  return payloadConsent(payload) === "accepted"
+  return !outsideInboundPhoneScope(payload) && payloadConsent(payload) === "accepted"
     ? payload
     : redactRetellContent(payload);
 }
@@ -168,6 +179,7 @@ interface ClaimedEventRow {
   provider_call_id: string | null;
   payload: unknown;
   attempt_count: number;
+  received_at: string | Date;
 }
 
 interface VoiceTargetRow {
@@ -275,7 +287,7 @@ function webhookCall(normalizedPayload: unknown) {
   if (!callId) throw new Error("Stored Retell event has no call id");
   const analysis = asObject(call.call_analysis);
   const custom = asObject(analysis?.custom_analysis_data);
-  const consentState = consent(custom?.recording_consent);
+  const consentState = payloadConsent(normalizedPayload);
   const accepted = consentState === "accepted";
   const durationMs =
     typeof call.duration_ms === "number" && Number.isFinite(call.duration_ms)
@@ -325,7 +337,8 @@ async function notifyWebhookAlert(
               $2, m.user_id, $3, 'high', 'Voice security event needs review',
               'A signed provider event could not be safely assigned. Call content was not exposed.'
          from workspace_memberships m
-        where m.workspace_id = $2 and m.role in ('owner','admin')
+        where m.workspace_id = $2 and m.role = 'owner'
+          and m.workspace_id = 'personal:' || m.user_id
        on conflict (id) do nothing`,
       [event.id, workspaceId, kind],
     );
@@ -354,7 +367,8 @@ async function processEvent(
     "unbindInboundNumber" | "bindInboundNumber"
   >,
 ): Promise<"completed" | "ignored"> {
-  if (!["call_started", "call_ended", "call_analyzed"].includes(event.event_type)) {
+  if (!["call_started", "call_ended", "call_analyzed"].includes(event.event_type) ||
+      outsideInboundPhoneScope(event.payload)) {
     await sql.query(
       `update voice_webhook_events
           set processing_state = 'ignored', processed_at = now(),
@@ -398,11 +412,11 @@ async function processEvent(
        $1,$2,$3,$4,$5,$6,$7,$8,$9,'voice-disclosure-v1',null,$10,
        $11,$12,
        case when $9 = 'accepted' and $12::text is not null
-            then now() + interval '8 minutes' else null end,
-       $9 <> 'accepted' and $8 = 'analyzed',
+            then $22::timestamptz + interval '8 minutes' else null end,
+       $9 in ('declined','not_recorded'),
        $13,$14,$15,$16,$17,$18,$19,$20,$21,
-       case when $9 = 'accepted' then now() + interval '10 minutes' else now() end,
-       now() + interval '90 days'
+       case when $9 = 'accepted' then $22::timestamptz + interval '10 minutes' else now() end,
+       $22::timestamptz + interval '90 days'
      )
      on conflict (retell_call_id) do update set
        phone_number_id = coalesce(excluded.phone_number_id, voice_calls.phone_number_id),
@@ -437,6 +451,8 @@ async function processEvent(
                           voice_calls.provider_recording_expires_at)
             when excluded.consent_state in ('declined','not_recorded') then null
             else voice_calls.provider_recording_expires_at end,
+       audio_delete_after = case when excluded.consent_state = 'accepted'
+            then excluded.audio_delete_after else voice_calls.audio_delete_after end,
        provider_delete_required = voice_calls.provider_delete_required
                                   or excluded.provider_delete_required,
        caller_name = case when excluded.consent_state = 'accepted'
@@ -492,6 +508,7 @@ async function processEvent(
       call.durationSeconds,
       call.startedAt,
       call.endedAt,
+      event.received_at,
     ],
   );
   const persistedCallId = rows[0]?.id;
@@ -501,17 +518,25 @@ async function processEvent(
     ]);
   }
 
+  if (call.failed && event.event_type === "call_ended") {
+    await reportVoiceOperationalEvent("call_processing_error", {
+      operation: "provider_reported_failed_call", workspaceId: target.workspace_id,
+    });
+  }
+
   if (call.durationSeconds !== null && event.event_type !== "call_started") {
     await sql.query(
       `insert into voice_usage_ledger (
          id, workspace_id, call_id, billable_seconds, occurred_at
-       ) values ($1,$2,$3,$4,coalesce($5::timestamptz,now()))
+       ) values ($1,$2,$3,$4,coalesce(
+         (select admitted_at from voice_call_admissions where provider_call_id = $6 and workspace_id = $2),
+         $5::timestamptz,now()))
        on conflict (workspace_id, call_id) do update set
          billable_seconds = greatest(voice_usage_ledger.billable_seconds,
                                      excluded.billable_seconds),
          occurred_at = excluded.occurred_at`,
       [`voice_usage_${randomUUID()}`, target.workspace_id, persistedCallId,
-        call.durationSeconds, call.endedAt],
+        call.durationSeconds, call.endedAt, call.callId],
     );
 
     // The usage write is idempotent, so a retried signed webhook can safely
@@ -565,7 +590,8 @@ async function processEvent(
                    when $4 then 'A consented missed-call summary is ready.'
                    else 'A call ended without retained content.' end
          from workspace_memberships m
-        where m.workspace_id = $2 and m.role in ('owner','admin')
+        where m.workspace_id = $2 and m.role = 'owner'
+          and m.workspace_id = 'personal:' || m.user_id
        on conflict (call_id, kind, recipient_user_id)
        where call_id is not null do nothing`,
       [persistedCallId, target.workspace_id, call.urgency, accepted],
@@ -625,7 +651,7 @@ export async function processVoiceWebhookBatch(
             attempt_count = attempt_count + 1, updated_at = now()
        from candidates c where e.id = c.id
      returning e.id, e.workspace_id, e.event_key, e.event_type, e.provider_call_id,
-               e.payload, e.attempt_count`,
+               e.payload, e.attempt_count, e.received_at`,
     [MAX_PROCESS_ATTEMPTS, safeLimit, eventKey ?? null],
   );
   const result: WebhookBatchResult = {
@@ -647,6 +673,9 @@ export async function processVoiceWebhookBatch(
       );
       result[state] += 1;
     } catch (error) {
+      await reportVoiceOperationalEvent("call_processing_error", {
+        operation: "process_retell_event", workspaceId: event.workspace_id ?? undefined,
+      });
       if (error instanceof WebhookQuarantineError) {
         const alertState = await notifyWebhookAlert(
           event, error.workspaceIds, "voice_webhook_quarantined", sql,

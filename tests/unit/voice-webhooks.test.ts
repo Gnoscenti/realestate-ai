@@ -1,10 +1,11 @@
 import { createHmac, randomUUID } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getSql } from "../../src/lib/db";
-import { listVoiceCalls } from "../../src/lib/voice/calls.server";
+import { listVoiceCalls, readVoiceRecording } from "../../src/lib/voice/calls.server";
+import { requireActiveVoiceEntitlement } from "../../src/lib/voice/entitlements.server";
 import { sweepVoiceRetention } from "../../src/lib/voice/maintenance.server";
 import { RetellVoiceRuntime } from "../../src/lib/voice/retell.server";
-import { ensureVoiceAssistantDraft } from "../../src/lib/voice/repository.server";
+import { ensureVoiceAssistantDraft, getVoiceSetup } from "../../src/lib/voice/repository.server";
 import {
   acceptRetellWebhook,
   processAcceptedRetellWebhook,
@@ -75,6 +76,30 @@ async function voiceTarget() {
 }
 
 describe("Retell webhook inbox", () => {
+  beforeEach(() => { vi.stubEnv("VOICE_RECORDING_ORIGIN", "https://signed.example"); });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it.each([{ direction: "outbound" }, { call_type: "web_call" }])(
+    "ignores calls outside the inbound phone workflow (%o)", async (kind) => {
+      const target = await voiceTarget();
+      const raw = JSON.stringify({
+        event: "call_analyzed",
+        call: {
+          call_id: `call_${randomUUID()}`, agent_id: target.agentId, to_number: target.e164,
+          ...kind, transcript: "out of scope content", duration_ms: 12000,
+          call_analysis: { custom_analysis_data: { recording_consent: "accepted" } },
+        },
+      });
+      const runtime = new RetellVoiceRuntime({ apiKey, voiceId: "unused" });
+      const event = await acceptRetellWebhook(raw, signed(raw), runtime, target.sql);
+      const inbox = await target.sql.query<{ payload: unknown }>(
+        "select payload from voice_webhook_events where event_key = $1", [event.eventKey],
+      );
+      expect(JSON.stringify(inbox)).not.toContain("out of scope content");
+      expect((await processAcceptedRetellWebhook(event.eventKey, target.sql)).ignored).toBe(1);
+      expect((await listVoiceCalls(target.userId, target.workspace.id, {}, target.sql)).calls).toEqual([]);
+    },
+  );
   it("makes an accepted analyzed call visible inline before the POST returns", async () => {
     const target = await voiceTarget();
     const raw = JSON.stringify({
@@ -175,7 +200,9 @@ describe("Retell webhook inbox", () => {
       status: "analyzed",
       consentState: "accepted",
       consentRecordedAt: null,
-      recordingUrl: "https://signed.example/recording.wav",
+      recordingUrl: `/api/voice/calls?${new URLSearchParams({
+        workspaceId: target.workspace.id, recording: result.calls[0]!.id,
+      })}`,
       recordingAvailable: true,
     });
     expect(
@@ -187,6 +214,60 @@ describe("Retell webhook inbox", () => {
     await expect(
       listVoiceCalls(outsiderUserId, target.workspace.id, {}, target.sql),
     ).rejects.toThrow("Workspace not found");
+  });
+
+  it("isolates two solo accounts, including accidental memberships and copied playback links", async () => {
+    const a = await voiceTarget();
+    const b = await voiceTarget();
+    const runtime = new RetellVoiceRuntime({ apiKey, voiceId: "unused" });
+    const raw = JSON.stringify({
+      event: "call_analyzed",
+      call: {
+        call_id: `call_${randomUUID()}`, agent_id: a.agentId, to_number: a.e164,
+        from_number: "+15555550123", transcript: "A private showing request",
+        recording_url: "https://signed.example/recording.wav",
+        call_analysis: { custom_analysis_data: { recording_consent: "accepted", caller_name: "A Caller" } },
+      },
+    });
+    const event = await acceptRetellWebhook(raw, signed(raw), runtime, a.sql);
+    await processAcceptedRetellWebhook(event.eventKey, a.sql);
+    const { calls: [call] } = await listVoiceCalls(a.userId, a.workspace.id, {}, a.sql);
+    expect(call?.callerName).toBe("A Caller");
+    const playback = new URL(call!.recordingUrl!, "https://app.example");
+    expect(playback.searchParams.get("recording")).toBe(call.id);
+    expect(JSON.stringify(call)).not.toContain("signed.example");
+
+    const setupA = await getVoiceSetup(a.userId, a.workspace.id, a.sql);
+    const setupB = await getVoiceSetup(b.userId, b.workspace.id, a.sql);
+    expect(setupA.assistant.id).not.toBe(setupB.assistant.id);
+    expect(setupA.phoneNumber).toBe(a.e164);
+    expect(setupB.phoneNumber).toBe(b.e164);
+    expect((await listVoiceCalls(b.userId, b.workspace.id, {}, a.sql)).calls).toEqual([]);
+    await a.sql.query(
+      "insert into workspace_memberships (workspace_id, user_id, role) values ($1,$2,'admin')",
+      [a.workspace.id, b.userId],
+    );
+    await expect(getVoiceSetup(b.userId, a.workspace.id, a.sql)).rejects.toThrow("Workspace not found");
+    await expect(requireActiveVoiceEntitlement(b.userId, a.workspace.id, a.sql)).rejects.toThrow("Workspace not found");
+    await expect(listVoiceCalls(b.userId, a.workspace.id, {}, a.sql)).rejects.toThrow("Workspace not found");
+
+    const media = vi.fn(async () => new Response("audio", { headers: { "content-type": "audio/wav" } }));
+    vi.stubEnv("VOICE_RECORDING_ORIGIN", "https://signed.example");
+    try {
+      await expect(readVoiceRecording(b.userId, a.workspace.id, call.id, a.sql, media)).rejects.toThrow("Workspace not found");
+      expect((await readVoiceRecording(b.userId, b.workspace.id, call.id, a.sql, media)).status).toBe(404);
+      expect(media).not.toHaveBeenCalled();
+      const stream = await readVoiceRecording(a.userId, a.workspace.id, call.id, a.sql, media);
+      expect(stream.status).toBe(200);
+      expect(stream.headers.get("cache-control")).toContain("no-store");
+      expect(await stream.text()).toBe("audio");
+      await a.sql.query("update voice_calls set provider_recording_expires_at = now() where id = $1", [call.id]);
+      expect((await readVoiceRecording(a.userId, a.workspace.id, call.id, a.sql, media)).status).toBe(404);
+      expect((await listVoiceCalls(a.userId, a.workspace.id, {}, a.sql)).calls[0].recordingUrl).toBeNull();
+      expect(media).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("pauses new calls when completed-call usage reaches the allowance", async () => {
@@ -392,6 +473,9 @@ describe("Retell webhook inbox", () => {
       provider_deleted_at: null,
       from_number: null,
     });
+    const media = vi.fn();
+    expect((await readVoiceRecording(target.userId, target.workspace.id, calls.calls[0].id, target.sql, media)).status).toBe(404);
+    expect(media).not.toHaveBeenCalled();
 
     let deletedCallId: string | null = null;
     await sweepVoiceRetention(target.sql, {
@@ -461,6 +545,10 @@ describe("Retell webhook inbox", () => {
         where retell_call_id = $1`,
       [acceptedCallId],
     );
+    const beforeSweep = await listVoiceCalls(target.userId, target.workspace.id, {}, target.sql);
+    expect(beforeSweep.calls.find((call) => call.retellCallId === acceptedCallId)).toMatchObject({
+      callerName: null, fromNumber: null, transcript: null, recordingUrl: null,
+    });
     await sweepVoiceRetention(target.sql, { async deleteCall() {} });
 
     const rows = await target.sql.query<{

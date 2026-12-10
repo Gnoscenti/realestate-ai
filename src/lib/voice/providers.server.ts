@@ -88,6 +88,7 @@ export interface TelephonyProvider {
     country: "US";
     areaCode?: string;
     idempotencyKey: string;
+    reconcileOnly?: boolean;
   }): Promise<ReservedPhoneNumber>;
   configureRetellSipRouting(input: {
     phoneNumberSid: string;

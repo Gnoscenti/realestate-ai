@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { getSql, type Sql } from "@/lib/db";
-import { requireWorkspaceAccess } from "@/lib/workspaces/repository.server";
+import { reportVoiceOperationalEvent } from "./monitoring.server";
 import { createLiveVoiceProviders } from "./live-providers.server";
 import {
   getVoiceAllowanceStatus,
@@ -10,6 +10,7 @@ import { composeAndSaveVoicePrompt } from "./prompt.server";
 import type { TelephonyProvider, VoiceRuntimeProvider } from "./providers.server";
 import {
   ensureVoiceAssistantDraft,
+  requireSoloVoiceWorkspace,
   getLatestPromptVersion,
   getVoiceSetup,
 } from "./repository.server";
@@ -75,6 +76,7 @@ interface ProvisioningJobRow {
   failure_count: number;
   worker_token: string | null;
   provider_mutation_intent: "create_llm" | "create_agent_draft" | null;
+  number_purchase_attempted_at: string | Date | null;
   provider_mutation_intent_at: string | Date | null;
   requested_by_user_id: string;
   assistant_id: string;
@@ -173,7 +175,7 @@ async function loadJob(id: string, workspaceId: string, sql: Sql) {
             j.retell_agent_version, j.twilio_phone_number_sid,
             j.twilio_trunk_sid, j.twilio_termination_uri, j.failure_count,
             j.worker_token, j.provider_mutation_intent,
-            j.provider_mutation_intent_at,
+            j.provider_mutation_intent_at, j.number_purchase_attempted_at,
             j.requested_by_user_id,
             a.id as assistant_id, a.display_name as assistant_display_name,
             a.provisioning_identity,
@@ -226,7 +228,7 @@ async function notifyProvisioningDeadLetter(
             'Voice setup needs attention',
             'Voice setup stopped after repeated provider failures. No new number will be purchased until an administrator reviews it.'
        from workspace_memberships m
-      where m.workspace_id = $2 and m.role in ('owner', 'admin')
+      where m.workspace_id = $2 and m.role = 'owner' and m.workspace_id = 'personal:' || m.user_id
      on conflict (id) do nothing`,
     [job.id, job.workspace_id],
   );
@@ -275,6 +277,9 @@ async function failJob(
     ],
   );
   if (!rows[0]) throw new VoiceWorkspaceMutationLeaseLostError(job.workspace_id);
+  await reportVoiceOperationalEvent("provisioning_failure", {
+    workspaceId: job.workspace_id, operation: job.step,
+  });
   if (rows[0]?.state !== "dead_letter") return "retried";
 
   await fencedQuery(lease, sql,
@@ -457,7 +462,7 @@ export async function provisionVoiceAssistant(
 ): Promise<VoiceProvisioningResult> {
   const input = provisionVoiceInputSchema.parse(rawInput);
   const sql = sqlOverride ?? (await getSql());
-  await requireWorkspaceAccess(userId, input.workspaceId, ["owner", "admin"], sql);
+  await requireSoloVoiceWorkspace(userId, input.workspaceId, sql);
   const allowance = await getVoiceAllowanceStatus(input.workspaceId, sql);
   if (allowance.state !== "active") {
     return {
@@ -596,6 +601,7 @@ async function advanceJobOneStep(
   sql: Sql,
   lease: VoiceWorkspaceMutationLease,
 ): Promise<"advanced" | "blocked"> {
+  await requireSoloVoiceWorkspace(job.requested_by_user_id, job.workspace_id, sql);
   const allowance = await getVoiceAllowanceStatus(job.workspace_id, sql);
   if (allowance.state !== "active") {
     await pauseJobForPolicy(job, allowance, providers, sql, lease);
@@ -867,10 +873,18 @@ async function advanceJobOneStep(
         return "blocked";
       }
       await lease.assertOwned();
+      const marked = await fencedQuery<{ id: string }>(lease, sql,
+        `update voice_provisioning_jobs
+            set number_purchase_attempted_at = coalesce(number_purchase_attempted_at, now())
+          where id=$1 and workspace_id=$2 and state='running' and worker_token=$3
+          returning id`, [job.id, job.workspace_id, job.worker_token],
+      );
+      if (!marked[0]) throw new VoiceWorkspaceMutationLeaseLostError(job.workspace_id);
       const reserved = await providers.telephony.reserveLocalNumber({
         country: "US",
         areaCode: requestedAreaCode,
         idempotencyKey: job.provisioning_identity,
+        reconcileOnly: Boolean(job.number_purchase_attempted_at),
       });
       await lease.assertOwned();
       await fencedQuery(lease, sql,
@@ -983,7 +997,7 @@ async function advanceJobOneStep(
           e164: phone.e164,
           terminationUri: phone.twilio_termination_uri,
           providerAgentId: job.retell_agent_id,
-          nickname: `Cloud Realtor inbound ${phone.e164.slice(-4)}`,
+          nickname: `cloud-realtor:${job.provisioning_identity}`,
         });
       } else {
         providerMayBeBound = true;
@@ -1227,7 +1241,7 @@ export async function advanceMyVoiceProvisioning(
   sqlOverride?: Sql,
 ): Promise<{ worker: VoiceProvisioningBatchResult; setup: VoiceSetup }> {
   const sql = sqlOverride ?? (await getSql());
-  await requireWorkspaceAccess(userId, workspaceId, ["owner", "admin"], sql);
+  await requireSoloVoiceWorkspace(userId, workspaceId, sql);
   const worker = await processVoiceProvisioningBatch(
     sql, providersOverride, 1, workspaceId,
   );
@@ -1250,7 +1264,7 @@ export async function retryReviewedVoiceDeadLetter(
     throw new Error("Provider inventory review confirmation is required");
   }
   const sql = sqlOverride ?? (await getSql());
-  await requireWorkspaceAccess(userId, workspaceId, ["owner", "admin"], sql);
+  await requireSoloVoiceWorkspace(userId, workspaceId, sql);
   await withVoiceWorkspaceMutationLease(
     workspaceId,
     `dead-letter-retry:${jobId}`,
@@ -1263,6 +1277,7 @@ export async function retryReviewedVoiceDeadLetter(
       await fencedQuery(lease, sql,
         `update voice_provisioning_jobs
             set state = 'pending', worker_token = null, failure_count = 0,
+                  number_purchase_attempted_at = null,
                 provider_mutation_intent = null,
                 provider_mutation_intent_at = null,
                 dead_lettered_at = null, alert_state = 'not_required',
@@ -1305,7 +1320,7 @@ export async function saveAndSyncVoicePrompt(
   jobState?: "queued";
 }> {
   const sql = sqlOverride ?? (await getSql());
-  await requireWorkspaceAccess(userId, workspaceId, ["owner", "admin"], sql);
+  await requireSoloVoiceWorkspace(userId, workspaceId, sql);
   const saved = await composeAndSaveVoicePrompt(
     userId, workspaceId, customization, sql,
   );

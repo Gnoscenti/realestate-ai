@@ -3,6 +3,7 @@ import {
   createHmac,
   timingSafeEqual,
 } from "node:crypto";
+import { getVoiceAdmissionWebhookUrl } from "./config.server";
 import type {
   NormalizedVoiceWebhook,
   VoiceRuntimeAgentInput,
@@ -33,7 +34,7 @@ export class AmbiguousVoiceProviderMutationError extends Error {
 
   constructor(resource: string, options?: { cause?: unknown }) {
     super(
-      `Retell ${resource} may have succeeded but cannot be reconciled automatically`,
+      `${resource} may have succeeded but cannot be reconciled automatically`,
       options,
     );
     this.name = "AmbiguousVoiceProviderMutationError";
@@ -60,13 +61,13 @@ function timestampToIso(value: unknown): string | null {
   return Number.isNaN(date.valueOf()) ? null : date.toISOString();
 }
 
-export function verifyRetellWebhook(
+export function verifyRetellSignature(
   rawBody: string,
   signature: string | null,
   apiKey: string,
   nowMs = Date.now(),
-): NormalizedVoiceWebhook {
-  const match = /^v=(\d+),d=([a-f0-9]+)$/i.exec(signature ?? "");
+): void {
+  const match = /^v=(\d+),d=([a-f0-9]{64})$/i.exec(signature ?? "");
   if (!match) throw new Error("Invalid Retell signature");
   const timestamp = Number(match[1]);
   if (
@@ -86,6 +87,15 @@ export function verifyRetellWebhook(
     throw new Error("Invalid Retell signature");
   }
 
+}
+
+export function verifyRetellWebhook(
+  rawBody: string,
+  signature: string | null,
+  apiKey: string,
+  nowMs = Date.now(),
+): NormalizedVoiceWebhook {
+  verifyRetellSignature(rawBody, signature, apiKey, nowMs);
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawBody);
@@ -120,9 +130,22 @@ export class RetellVoiceRuntime implements VoiceRuntimeProvider {
       voiceId: string;
       model?: string;
       baseUrl?: string;
+      inboundWebhookUrl?: string;
       fetchImpl?: FetchLike;
     },
   ) {}
+
+  private admissionBinding() {
+    // Without a static agent Retell disconnects if admission is unavailable.
+    return {
+      inbound_webhook_url: this.options.inboundWebhookUrl ?? getVoiceAdmissionWebhookUrl(),
+      inbound_fallback_enabled: false,
+      inbound_agents: [],
+      outbound_agents: [],
+      inbound_sms_agents: [],
+      outbound_sms_agents: [],
+    };
+  }
 
   private async request<T>(
     path: string,
@@ -162,8 +185,11 @@ export class RetellVoiceRuntime implements VoiceRuntimeProvider {
 
   private llmConfiguration(input: VoiceRuntimeAgentInput) {
     return {
-      model: this.options.model ?? "gpt-4.1-mini",
-      model_temperature: 0,
+      model_config: {
+        type: "cascading",
+        primary: { model: this.options.model ?? "gpt-4.1-mini" },
+        temperature: 0,
+      },
       start_speaker: "agent",
       begin_message: input.recordingDisclosure,
       general_prompt: input.systemPrompt,
@@ -198,6 +224,7 @@ export class RetellVoiceRuntime implements VoiceRuntimeProvider {
       // Retell sends artifacts in the signed webhook but does not retain them
       // under this mode. This avoids storing a pre-consent full call there.
       data_storage_setting: "basic_attributes_only",
+      data_storage_retention_days: 90,
       opt_in_signed_url: true,
       signed_url_expiration_ms: 600_000,
       end_call_after_silence_ms: 60_000,
@@ -229,15 +256,15 @@ export class RetellVoiceRuntime implements VoiceRuntimeProvider {
             {
               type: "enum",
               name: "recording_consent",
-              description: "Whether the caller affirmatively consented to recording.",
+              description: "Accepted only for an unambiguous affirmative answer to the AI's disclosure and request for both recording and transcription before intake. Use declined for refusal of either, including a later withdrawal. Use unknown for silence, ambiguity, or missing evidence.",
               choices: ["accepted", "declined", "unknown"],
               required: true,
             },
       ],
       handbook_config: {
-        ai_disclosure: true,
-        scope_boundaries: true,
-        high_empathy: true,
+        ai_disclosure: {},
+        scope_boundaries: {},
+        high_empathy: {},
       },
     };
   }
@@ -352,9 +379,9 @@ export class RetellVoiceRuntime implements VoiceRuntimeProvider {
       };
     } catch (error) {
       if (!mutationMayHaveCommitted(error)) throw error;
-      const reconciled = await this.findAgentByMarker(input.agentMarker);
+      const reconciled = await this.findAgentByMarker(input.agentMarker).catch(() => null);
       if (reconciled) return this.getAgentResult(reconciled);
-      throw error;
+      throw new AmbiguousVoiceProviderMutationError("Retell agent creation", { cause: error });
     }
   }
 
@@ -424,18 +451,22 @@ export class RetellVoiceRuntime implements VoiceRuntimeProvider {
     providerAgentVersion: number;
     versionDescription: string;
   }): Promise<void> {
-    const versions = await this.request<Array<{ version?: number; is_published?: boolean }>>(
-      `/get-agent-versions/${encodeURIComponent(input.providerAgentId)}`,
+    const version = await this.request<{
+      agent_id?: string;
+      version?: number;
+      is_published?: boolean;
+    }>(
+      `/get-agent/${encodeURIComponent(input.providerAgentId)}?version=${input.providerAgentVersion}`,
       { method: "GET" },
     );
     if (
-      versions.some(
-        (version) =>
-          version.version === input.providerAgentVersion && version.is_published,
-      )
+      version?.agent_id !== input.providerAgentId ||
+      version.version !== input.providerAgentVersion ||
+      typeof version.is_published !== "boolean"
     ) {
-      return;
+      throw new Error("Retell did not confirm the requested agent version");
     }
+    if (version.is_published) return;
     await this.request<void>(
       `/publish-agent-version/${encodeURIComponent(input.providerAgentId)}`,
       {
@@ -462,16 +493,7 @@ export class RetellVoiceRuntime implements VoiceRuntimeProvider {
           phone_number: input.e164,
           termination_uri: input.terminationUri,
           transport: "TCP",
-          inbound_agents: [
-            {
-              agent_id: input.providerAgentId,
-              agent_version: "latest_published",
-              weight: 1,
-            },
-          ],
-          outbound_agents: [],
-          inbound_sms_agents: [],
-          outbound_sms_agents: [],
+          ...this.admissionBinding(),
           nickname: input.nickname,
           allowed_inbound_country_list: ["US", "CA"],
         }),
@@ -487,13 +509,17 @@ export class RetellVoiceRuntime implements VoiceRuntimeProvider {
       ) {
         throw error;
       }
+      let existing;
       try {
-        await this.request(
+        existing = await this.request<{ phone_number?: string; nickname?: string }>(
           `/get-phone-number/${encodeURIComponent(input.e164)}`,
           { method: "GET" },
         );
       } catch {
         throw error;
+      }
+      if (existing.phone_number !== input.e164 || existing.nickname !== input.nickname) {
+        throw new AmbiguousVoiceProviderMutationError("Retell phone ownership");
       }
     }
     await this.bindInboundNumber(input);
@@ -507,18 +533,7 @@ export class RetellVoiceRuntime implements VoiceRuntimeProvider {
       `/update-phone-number/${encodeURIComponent(input.e164)}`,
       {
         method: "PATCH",
-        body: JSON.stringify({
-          inbound_agents: [
-            {
-              agent_id: input.providerAgentId,
-              agent_version: "latest_published",
-              weight: 1,
-            },
-          ],
-          outbound_agents: [],
-          inbound_sms_agents: [],
-          outbound_sms_agents: [],
-        }),
+        body: JSON.stringify({ ...this.admissionBinding(), fallback_number: null, inbound_sms_webhook_url: null }),
       },
     );
   }
@@ -530,6 +545,10 @@ export class RetellVoiceRuntime implements VoiceRuntimeProvider {
         {
           method: "PATCH",
           body: JSON.stringify({
+            inbound_webhook_url: null,
+            inbound_sms_webhook_url: null,
+            inbound_fallback_enabled: false,
+            fallback_number: null,
             inbound_agents: [],
             outbound_agents: [],
             inbound_sms_agents: [],

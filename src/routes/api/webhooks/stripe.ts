@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { reportVoiceOperationalEvent } from "@/lib/voice/monitoring.server";
 import {
   createVoiceStripeClient,
   getVoiceStripeConfig,
@@ -37,6 +38,7 @@ export async function receiveStripeWebhook(
 ): Promise<Response> {
   const config = deps.config ?? getVoiceStripeConfig();
   if (!config) {
+    await reportVoiceOperationalEvent("webhook_failure", { operation: "stripe_configuration" });
     return new Response("Voice billing webhook is not configured", {
       status: 503,
     });
@@ -56,24 +58,27 @@ export async function receiveStripeWebhook(
   }
   if (rawBody === null) return new Response("Payload too large", { status: 413 });
 
-  const stripe = deps.stripe ?? (await createVoiceStripeClient(config.secretKey));
+  let stripe: StripeClientLike;
+  try {
+    stripe = deps.stripe ?? (await createVoiceStripeClient(config.secretKey));
+  } catch {
+    await reportVoiceOperationalEvent("webhook_failure", { operation: "stripe_client" });
+    return new Response("Webhook temporarily unavailable", { status: 503 });
+  }
   let event;
   try {
     // Stripe signs the exact raw bytes. Never call request.json() here.
     event = stripe.webhooks.constructEvent(rawBody, signature, config.webhookSecret);
   } catch {
+    console.warn("[voice-webhook-rejected]", { provider: "stripe", reason: "signature" });
     return new Response("Invalid signature", { status: 400 });
   }
 
   try {
     await processVoiceStripeEvent(event, rawBody, { config, stripe });
     return new Response(null, { status: 204 });
-  } catch (error) {
-    console.error("[voice-billing] verified Stripe event failed", {
-      eventId: event.id,
-      eventType: event.type,
-      error: error instanceof Error ? error.message : "unknown",
-    });
+  } catch {
+    await reportVoiceOperationalEvent("webhook_failure", { operation: "stripe_delivery" });
     // A non-2xx response tells Stripe to retry. Event writes and entitlement
     // writes are atomic and deduplicated by event_id when the retry succeeds.
     return new Response("Webhook temporarily unavailable", { status: 500 });

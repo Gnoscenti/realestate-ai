@@ -161,9 +161,9 @@ transfer path. Native push delivery is separate work.
   credentials in an isolated pilot. Verify number ownership, inbound routing,
   webhook signature/replay controls, provider privacy settings and account limits.
 - [ ] Obtain explicit approval before purchasing a number, changing billing or
-  forwarding an agent's existing line. Recheck the branch's hard-coded $79/month
-  and included-minute assumptions before any commercial launch; they are code
-  configuration, not a newly approved offer.
+  forwarding an agent's existing line. The invited beta costs $23/month for
+  200 inbound AI minutes. New calls pause at the limit with no overage charges.
+  Verify the configured Stripe price and signed webhook before opening enrollment.
 - [ ] For existing mobile numbers, document carrier-specific no-answer/busy
   forwarding and its undo procedure. Test the actual ring delay, voicemail
   interaction and caller-ID behavior. Do not promise exactly four rings across

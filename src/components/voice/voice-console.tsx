@@ -45,6 +45,7 @@ import {
   provisionMyVoiceAssistant,
   saveMyVoicePrompt,
   saveMyVoiceSetupChecklist,
+  verifyMyForwardedTestCall,
 } from "@/lib/voice/api";
 import {
   startVoiceBillingPortal,
@@ -53,6 +54,7 @@ import {
 import {
   FORWARDING_GUIDES,
   formatVoicePhone,
+  isVoiceChecklistComplete,
   safeRecordingUrl,
   voiceReadinessLabel,
 } from "@/lib/voice/console";
@@ -62,6 +64,7 @@ import type {
   VoiceSetup,
   VoiceSetupChecklist,
 } from "@/lib/voice/types";
+import { voiceAreaCodePattern } from "@/lib/voice/types";
 import {
   DEMO_LOCKED_MESSAGE,
   isDemoModeError,
@@ -69,7 +72,6 @@ import {
   useDemoSession,
 } from "@/lib/demo-mode";
 import { demoVoiceConsoleState } from "@/lib/voice/demo-console";
-import { DemoLockedNotice } from "@/components/layout/demo-banner";
 
 function errorMessage(error: unknown): string {
   if (isDemoModeError(error)) return DEMO_LOCKED_MESSAGE;
@@ -172,8 +174,8 @@ function SetupSummary({ state }: { state: VoiceConsoleState }) {
           </CardTitle>
         </CardHeader>
         <CardContent className="text-xs leading-relaxed text-[var(--color-fg-muted)]">
-          A provider-active number is not field-ready until conditional
-          forwarding and the consent test are confirmed below.
+          Forwarding readiness requires a completed call from your business line
+          and the consent and rollback checks under Forward &amp; test.
         </CardContent>
       </Card>
       <Card>
@@ -268,10 +270,9 @@ function VoiceBillingPanel({
           Voice Assistant billing
         </CardTitle>
         <CardDescription>
-          $23 USD each month includes {state.billing.includedMinutes} completed
-          inbound AI minutes for this workspace. New calls pause after that
-          completed-call usage threshold; calls already in progress may finish.
-          No metered overage is charged.
+          $23 USD each month includes {state.billing.includedMinutes}
+          inbound AI minutes for this workspace. New calls pause at the limit.
+          There are no overage charges.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-3">
@@ -347,7 +348,7 @@ function ProvisioningPanel({
 
   async function provision() {
     if (!confirmed || !state.entitlement.canProvision || activationComplete) return;
-    if (areaCode.length !== 3) {
+    if (!voiceAreaCodePattern.test(areaCode)) {
       setError("Choose a three-digit US area code before requesting a number.");
       return;
     }
@@ -444,9 +445,11 @@ function ProvisioningPanel({
                 id="voice-area-code"
                 className="mt-1.5 h-11"
                 value={areaCode}
-                onChange={(event) =>
-                  setAreaCode(event.target.value.replace(/\D/g, "").slice(0, 3))
-                }
+                onChange={(event) => {
+                  setAreaCode(event.target.value.replace(/\D/g, "").slice(0, 3));
+                  setConfirmed(false);
+                  setRequestKey(null);
+                }}
                 inputMode="numeric"
                 autoComplete="tel-area-code"
                 placeholder="503"
@@ -465,10 +468,10 @@ function ProvisioningPanel({
                 onChange={(event) => setConfirmed(event.target.checked)}
               />
               <span>
-                I am authorized to activate this paid add-on and purchase a
-                dedicated inbound number or safely resume this workspace's
-                existing setup. I understand forwarding is a separate carrier
-                step and this feature never places outbound AI calls or sends SMS.
+                I authorize provisioning a dedicated number for this workspace
+                in my selected area code under the $23/month plan with 200
+                inbound AI minutes and no overages. I will configure and test
+                conditional forwarding separately.
               </span>
             </label>
             {error ? (
@@ -485,7 +488,7 @@ function ProvisioningPanel({
                 !confirmed ||
                 !state.entitlement.canProvision ||
                 !state.profile.ready ||
-                areaCode.length !== 3
+                !voiceAreaCodePattern.test(areaCode)
               }
               onClick={() => void provision()}
             >
@@ -694,7 +697,7 @@ const CHECKLIST_ITEMS: Array<{
   {
     key: "testCallCompleted",
     title: "External missed-call test completed",
-    detail: "From a different phone, the agent intentionally did not answer and the call reached this assistant after the expected delay.",
+    detail: "From a second phone, call the business line saved in your profile. Answer once to confirm normal routing. Call again, let it ring, then consent and leave a test message. Repeat and decline consent.",
   },
   {
     key: "callLogVerified",
@@ -716,19 +719,25 @@ function ForwardingPanel({
   onReload: () => Promise<void>;
 }) {
   const [checklist, setChecklist] = useState<VoiceSetupChecklist>(state.checklist);
+  const [testCaller, setTestCaller] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const carrierGuide = FORWARDING_GUIDES[checklist.carrier];
   const deviceGuide = FORWARDING_GUIDES[checklist.devicePlatform];
 
-  async function save() {
+  async function save(verify = false) {
     setBusy(true);
     setError(null);
     try {
       await saveMyVoiceSetupChecklist({
         data: { workspaceId: state.workspaceId, checklist },
       });
-      toast.success("Setup checklist saved");
+      if (verify) {
+        await verifyMyForwardedTestCall({
+          data: { workspaceId: state.workspaceId, testCaller },
+        });
+      }
+      toast.success(verify ? "Forwarded test call verified" : "Setup checklist saved");
       await onReload();
     } catch (error) {
       setError(errorMessage(error));
@@ -842,8 +851,9 @@ function ForwardingPanel({
             4. Mandatory test and rollback checklist
           </CardTitle>
           <CardDescription>
-            Check an item only after verifying it. A provider-active number is
-            shown as field-ready only when every item is saved.
+            Enter your original line as the business phone in your profile.
+            Complete each test, then verify the consented call within 30 minutes.
+            A call placed directly to the assistant number cannot verify forwarding.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -889,8 +899,18 @@ function ForwardingPanel({
             onClick={() => void save()}
           >
             {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
-            {busy ? "Saving…" : "Save verified checklist"}
+            {busy ? "Saving…" : "Save checklist"}
           </Button>
+          {!state.readyForMissedCalls && state.setup.phoneNumber ? (
+            <div className="space-y-2">
+              <Label htmlFor="voice-test-caller">Number of the second phone used for the consented test</Label>
+              <Input id="voice-test-caller" type="tel" value={testCaller}
+                onChange={(event) => setTestCaller(event.target.value)} placeholder="(619) 555-0123" />
+              <Button type="button" className="min-h-[44px]" disabled={
+                busy || !testCaller.trim() || !isVoiceChecklistComplete(checklist)
+              } onClick={() => void save(true)}>Verify forwarded test call</Button>
+            </div>
+          ) : null}
         </CardContent>
       </Card>
     </div>
@@ -912,7 +932,7 @@ function CallCard({ call }: { call: VoiceCallRecord }) {
   const occurredAt = call.endedAt ?? call.startedAt ?? call.createdAt;
   const callerLabel = consented
     ? call.callerName || call.callbackNumber || call.fromNumber || "Unknown caller"
-    : call.fromNumber || "Caller—intake hidden";
+    : "Caller—intake hidden";
   return (
     <details className="group rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface)]">
       <summary className="flex min-h-[64px] cursor-pointer list-none items-center justify-between gap-3 p-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-primary)]">
@@ -1003,9 +1023,8 @@ function CallCard({ call }: { call: VoiceCallRecord }) {
                 Your browser does not support audio playback.
               </audio>
               <p className="mt-2 text-xs text-[var(--color-warning)]">
-                Retell recording links are signed and expire in roughly 10
-                minutes. Long-term private recording storage is not available
-                in this release.
+                Playback requires your signed-in account and an unexpired
+                provider recording link.
               </p>
               <Button
                 asChild
@@ -1014,14 +1033,14 @@ function CallCard({ call }: { call: VoiceCallRecord }) {
               >
                 <a href={recordingUrl} target="_blank" rel="noreferrer">
                   <ExternalLink className="h-4 w-4" />
-                  Open signed recording
+                  Open recording
                 </a>
               </Button>
             </>
           ) : (
             <p className="mt-1 text-sm text-[var(--color-fg-muted)]">
               {consented
-                ? "No valid HTTPS recording link is available. It may not have been returned or the signed link may have expired."
+                ? "No recording is available for playback. Its temporary link may have expired."
                 : "Recording playback is disabled because affirmative consent is not present in the verified call record."}
             </p>
           )}
@@ -1244,7 +1263,7 @@ export function VoiceConsole() {
             <h1 className="font-display text-2xl font-semibold tracking-tight">
               Missed-call assistant
             </h1>
-            <Badge variant="accent">Premium add-on</Badge>
+            <Badge variant="accent">Invited beta</Badge>
           </div>
           <p className="mt-1 max-w-2xl text-sm leading-relaxed text-[var(--color-fg-muted)]">
             A disclosed inbound AI receptionist for busy, missed, or unanswered
@@ -1260,11 +1279,11 @@ export function VoiceConsole() {
       </header>
 
       {demo && (
-        <DemoLockedNotice feature="The missed-call assistant">
-          With an account you subscribe for $23/month, get a dedicated local number, forward
-          missed calls to it, and see each caller&apos;s message in Call Logs. Below is the setup a
-          new workspace sees.
-        </DemoLockedNotice>
+        <p role="note" data-testid="demo-locked-notice" className="rounded-[var(--radius-md)] border p-4 text-sm">
+          Invited solo realtors can forward missed calls to a dedicated number
+          and review consented messages. The beta is $23 per month for 200 inbound
+          AI minutes. Enrollment is closed to the public.
+        </p>
       )}
 
       <SetupSummary state={state} />
