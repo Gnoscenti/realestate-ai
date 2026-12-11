@@ -170,6 +170,14 @@ describe("voice console persistence", () => {
     ).rejects.toThrow("unverified");
     await verifyForwardedTestCall(userId, workspace.id, caller, sql);
     expect((await getVoiceConsoleState(userId, workspace.id, sql)).readyForMissedCalls).toBe(true);
+    await saveVoiceSetupChecklist(userId, workspace.id, { ...completeChecklist, carrier: "att" }, sql);
+    expect((await getVoiceConsoleState(userId, workspace.id, sql)).readyForMissedCalls).toBe(false);
+    await expect(verifyForwardedTestCall(userId, workspace.id, caller, sql)).rejects.toThrow("unverified");
+    await admit(await completedTest("accepted", caller));
+    await expect(verifyForwardedTestCall(userId, workspace.id, caller, sql)).rejects.toThrow("unverified");
+    await admit(await completedTest("declined", null));
+    await verifyForwardedTestCall(userId, workspace.id, caller, sql);
+    expect((await getVoiceConsoleState(userId, workspace.id, sql)).readyForMissedCalls).toBe(true);
     await sql.query(
       "update agent_profiles set business_phone = $2, updated_at = now() where workspace_id = $1",
       [workspace.id, "+16195550104"],

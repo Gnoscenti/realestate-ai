@@ -63,7 +63,7 @@ export interface VoiceRuntimeProvider {
     e164: string;
     providerAgentId: string;
   }): Promise<void>;
-  unbindInboundNumber(input: { e164: string }): Promise<void>;
+  unbindInboundNumber(input: { e164: string; expectedNickname?: string }): Promise<void>;
   deleteCall(providerCallId: string): Promise<void>;
   verifyAndNormalizeWebhook(
     rawBody: string,
@@ -83,13 +83,16 @@ export interface SipRoutingResult {
   originationUrlSid: string;
 }
 
+export interface LocalNumberRequest {
+  country: "US";
+  areaCode?: string;
+  idempotencyKey: string;
+  reconcileOnly?: boolean;
+  setPurchaseAttempted(attempted: boolean): Promise<void>;
+}
+
 export interface TelephonyProvider {
-  reserveLocalNumber(input: {
-    country: "US";
-    areaCode?: string;
-    idempotencyKey: string;
-    reconcileOnly?: boolean;
-  }): Promise<ReservedPhoneNumber>;
+  reserveLocalNumber(input: LocalNumberRequest): Promise<ReservedPhoneNumber>;
   configureRetellSipRouting(input: {
     phoneNumberSid: string;
     retellSipUri: string;

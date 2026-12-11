@@ -67,6 +67,12 @@ export const voiceSetupChecklistSchema = z.object({
 
 export type VoiceSetupChecklist = z.output<typeof voiceSetupChecklistSchema>;
 
+export function northAmericanPhone(value: string | null | undefined): string | null {
+  const digits = value?.replace(/[\s()+.-]/g, "");
+  if (digits && /^1?\d{10}$/.test(digits)) return "+1" + digits.slice(-10);
+  return null;
+}
+
 export const voiceAreaCodePattern = /^(?![2-9]11)[2-9]\d{2}$/;
 
 export const provisionVoiceInputSchema = z.object({

@@ -25,8 +25,7 @@ export async function countOverdueVoiceCalls(sqlOverride?: Sql): Promise<number>
   const sql = sqlOverride ?? await getSql();
   const [row] = await sql.query<{ count: number }>(
     `select count(*)::int as count from voice_call_admissions d
-      where d.admitted_at >= now() - interval '24 hours'
-        and d.admitted_at + d.reserved_seconds * interval '1 second' + interval '10 minutes' < now()
+      where d.admitted_at + d.reserved_seconds * interval '1 second' + interval '10 minutes' < now()
         and not exists (select 1 from voice_calls c join voice_usage_ledger u
           on u.call_id = c.id and u.workspace_id = c.workspace_id
           where c.workspace_id = d.workspace_id and c.retell_call_id = d.provider_call_id

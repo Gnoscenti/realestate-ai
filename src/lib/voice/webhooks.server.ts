@@ -289,10 +289,19 @@ function webhookCall(normalizedPayload: unknown) {
   const custom = asObject(analysis?.custom_analysis_data);
   const consentState = payloadConsent(normalizedPayload);
   const accepted = consentState === "accepted";
-  const durationMs =
-    typeof call.duration_ms === "number" && Number.isFinite(call.duration_ms)
-      ? Math.max(0, call.duration_ms)
-      : null;
+  const startedAt = timestamp(call.start_timestamp);
+  const endedAt = timestamp(call.end_timestamp);
+  let durationMs: number | null = null;
+  if (typeof call.duration_ms === "number" && Number.isFinite(call.duration_ms) && call.duration_ms >= 0) {
+    durationMs = call.duration_ms;
+  } else if (envelope?.event === "call_ended" || envelope?.event === "call_analyzed") {
+    // A terminal webhook can supply timestamps without an explicit duration.
+    if (startedAt && endedAt) {
+      const elapsed = Date.parse(endedAt) - Date.parse(startedAt);
+      if (elapsed >= 0) durationMs = elapsed;
+    }
+    if (durationMs === null && call.call_status === "not_connected") durationMs = 0;
+  }
   return {
     callId,
     agentId: stringValue(call.agent_id),
@@ -311,9 +320,9 @@ function webhookCall(normalizedPayload: unknown) {
       ? stringValue(analysis?.call_summary) ?? stringValue(call.call_summary)
       : null,
     durationSeconds:
-      durationMs === null ? null : Math.max(0, Math.ceil(durationMs / 1_000)),
-    startedAt: timestamp(call.start_timestamp),
-    endedAt: timestamp(call.end_timestamp),
+      durationMs === null ? null : Math.ceil(durationMs / 1_000),
+    startedAt,
+    endedAt,
     failed:
       call.call_status === "error" ||
       stringValue(call.disconnection_reason)?.startsWith("error_") === true,

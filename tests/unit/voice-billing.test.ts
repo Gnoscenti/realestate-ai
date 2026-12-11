@@ -68,6 +68,7 @@ function fakeStripe(overrides: Partial<StripeClientLike> = {}): StripeClientLike
       }),
     },
     invoices: {
+      listLineItems: vi.fn(),
       retrieve: vi.fn(async () => {
         throw new Error("invoice mock not configured");
       }),
@@ -195,10 +196,24 @@ describe("Voice Assistant Stripe billing", () => {
     });
     current.id = `sub_${randomUUID().replaceAll("-", "")}`;
     current.customer = `cus_${randomUUID().replaceAll("-", "")}`;
+    const paidInvoice = {
+      id: "in_beta_validation",
+      status: "paid",
+      livemode: false,
+      customer: current.customer,
+      parent: {
+        type: "subscription_details",
+        subscription_details: { subscription: current.id, metadata: current.metadata },
+      },
+      lines: { has_more: false, data: [{
+        id: "il_voice", pricing: { price_details: { price: config.priceId } }, amount: 0,
+      }] },
+    };
+    const listLineItems = vi.fn(async function* () {
+      yield* paidInvoice.lines.data;
+    });
     const stripe = fakeStripe({
-      invoices: { retrieve: vi.fn(async () => ({
-        id: "in_beta_validation", status: "paid", subscription: current.id,
-      })) },
+      invoices: { retrieve: vi.fn(async () => paidInvoice), listLineItems },
       subscriptions: { retrieve: vi.fn(async () => current) },
     });
     const checkout = (id: string, ownerId: string, billingConfig = config) =>
@@ -222,6 +237,7 @@ describe("Voice Assistant Stripe billing", () => {
       vi.stubEnv(key, "unit-test");
     }
     vi.stubEnv("VOICE_WEBHOOK_BASE_URL", "https://app.example");
+    vi.stubEnv("VOICE_RECORDING_ORIGIN", "https://media.example/");
     vi.stubEnv("VOICE_OPS_ALERT_WEBHOOK_URL", "https://alerts.example/voice");
     try {
       await expect(checkout(userId, workspace.id)).rejects.toThrow(/enrollment is closed/);
@@ -247,6 +263,38 @@ describe("Voice Assistant Stripe billing", () => {
       vi.stubEnv("RETELL_VOICE_ID", "");
       await expect(checkout(userId, workspace.id)).rejects.toThrow(/enrollment is closed/);
       vi.stubEnv("RETELL_VOICE_ID", "unit-test");
+      for (const origin of ["", "invalid", "http://media.example", "https://user@media.example", "https://media.example/path"]) {
+        vi.stubEnv("VOICE_RECORDING_ORIGIN", origin);
+        expect((await getVoiceBillingAvailability(userId, workspace.id, sql, stripe)).checkoutAvailable).toBe(false);
+        await expect(checkout(userId, workspace.id)).rejects.toThrow(/enrollment is closed/);
+      }
+      vi.stubEnv("VOICE_RECORDING_ORIGIN", "https://media.example/");
+      const invoiceLookup = vi.spyOn(stripe.invoices, "retrieve");
+      const otherPrice = { id: "il_other", pricing: { price_details: { price: "price_previous" } }, amount: 2_300 };
+      for (const invoice of [
+        { ...paidInvoice, status: "open" },
+        { ...paidInvoice, customer: "cus_other" },
+        { ...paidInvoice, parent: { type: "subscription_details",
+          subscription_details: { subscription: "sub_other", metadata: current.metadata } } },
+        { ...paidInvoice, parent: { type: "subscription_details", subscription_details: {
+          subscription: current.id, metadata: { ...current.metadata, workspace_id: other.id },
+        } } },
+        { ...paidInvoice, lines: { has_more: false, data: [otherPrice] } },
+      ]) {
+        invoiceLookup.mockResolvedValue(invoice);
+        expect((await getVoiceBillingAvailability(userId, workspace.id, sql, stripe)).checkoutAvailable).toBe(false);
+        await expect(checkout(userId, workspace.id)).rejects.toThrow(/enrollment is closed/);
+      }
+      // Credits or discounts can cover the plan in full. The finalized paid invoice
+      // still proves the configured price, including on a later Stripe page.
+      invoiceLookup.mockResolvedValue({ ...paidInvoice, lines: { has_more: true, data: [otherPrice] } });
+      expect((await getVoiceBillingAvailability(userId, workspace.id, sql, stripe)).checkoutAvailable).toBe(true);
+      expect(listLineItems).toHaveBeenCalledWith(paidInvoice.id, { starting_after: otherPrice.id, limit: 100 });
+      listLineItems.mockClear();
+      invoiceLookup.mockResolvedValue({ ...paidInvoice, lines: { ...paidInvoice.lines, has_more: true } });
+      expect((await getVoiceBillingAvailability(userId, workspace.id, sql, stripe)).checkoutAvailable).toBe(true);
+      expect(listLineItems).not.toHaveBeenCalled();
+      invoiceLookup.mockResolvedValue(paidInvoice);
       const offer = vi.spyOn(stripe.prices, "retrieve");
       for (const product of [{ active: false, livemode: false }, { active: true, livemode: true },
         { deleted: true }, "prod_unexpanded"]) {
@@ -262,6 +310,13 @@ describe("Voice Assistant Stripe billing", () => {
       const resolved = await resolveVoiceBillingEvent(cancellation, "a".repeat(64), config, stripe);
       expect(resolved).toMatchObject({ kind: "apply", update: { status: "canceled" } });
       offer.mockResolvedValue(price);
+      await sql.query("insert into workspace_memberships (workspace_id, user_id, role) values ($1,$2,'member')",
+        [workspace.id, otherId]);
+      expect((await getVoiceBillingAvailability(userId, workspace.id, sql, stripe)).checkoutAvailable).toBe(false);
+      await expect(checkout(userId, workspace.id)).rejects.toThrow(/enrollment is closed/);
+      expect(stripe.checkout.sessions.create).not.toHaveBeenCalled();
+      await sql.query("delete from workspace_memberships where workspace_id = $1 and user_id = $2",
+        [workspace.id, otherId]);
       expect((await getVoiceBillingAvailability(userId, workspace.id, sql, stripe)).checkoutAvailable).toBe(true);
       await expect(checkout(userId, workspace.id)).resolves.toHaveProperty("sessionId");
       expect(offer).toHaveBeenLastCalledWith(config.priceId, { expand: ["product"] });
@@ -289,6 +344,8 @@ describe("Voice Assistant Stripe billing", () => {
       createVoicePortalSession({ userId, workspaceId, returnUrl: "https://app.example/voice" },
         { config, stripe, sql });
     await bind(owner.id);
+    await sql.query("insert into workspace_memberships (workspace_id, user_id, role) values ($1,$2,'admin')",
+      [owner.id, otherId]);
     await expect(portal(ownerId, owner.id)).resolves.toHaveProperty("url");
     await expect(portal(otherId, owner.id)).rejects.toThrow(/Workspace not found/);
     await bind(other.id);
@@ -353,6 +410,7 @@ describe("Voice Assistant Stripe billing", () => {
     const stripe = fakeStripe({
       subscriptions: { retrieve: vi.fn(async () => current) },
       invoices: {
+        listLineItems: vi.fn(),
         retrieve: vi.fn(async () => ({
           id: "in_voice",
           paid: true,

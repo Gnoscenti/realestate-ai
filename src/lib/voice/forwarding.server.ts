@@ -18,10 +18,15 @@ export async function verifyForwardedTestCall(
   // Only the signed pre-answer webhook creates an admission. It validates
   // conditional diversion from the realtor's original business line.
   const result = await sql.query(
-    `with completed_tests as (
+    `with checklist as (
+       select workspace_id, forwarding_changed_at from voice_setup_checklists
+        where workspace_id = $1 for update
+     ), completed_tests as (
        select c.id, c.assistant_id, c.phone_number_id, c.consent_state, c.from_number,
               c.ended_at, prompt.version
          from voice_call_admissions d
+         join checklist on checklist.workspace_id = d.workspace_id
+          and (checklist.forwarding_changed_at is null or d.admitted_at >= checklist.forwarding_changed_at)
          join voice_calls c on c.workspace_id = d.workspace_id and c.retell_call_id = d.provider_call_id
           and c.phone_number_id = d.phone_id
          join voice_phone_numbers n on n.id = d.phone_id and n.workspace_id = c.workspace_id

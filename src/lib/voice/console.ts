@@ -117,6 +117,7 @@ export function isVoiceChecklistComplete(
 export function voiceReadinessLabel(
   state: Pick<VoiceConsoleState, "setup" | "entitlement" | "readyForMissedCalls">,
 ): string {
+  if (state.entitlement.reason === "VOICE_SOLE_MEMBERSHIP_REQUIRED") return "Solo workspace required";
   if (state.readyForMissedCalls) return "Ready for missed calls";
   if (state.entitlement.state === "allowance_exhausted") return "Paused at 200 minutes";
   if (state.setup.assistant.status === "paused") return "Calls paused";

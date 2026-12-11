@@ -50,6 +50,18 @@ export async function requireSoloVoiceWorkspace(userId: string, workspaceId: str
   return workspace;
 }
 
+// Admission and new purchases require a personal workspace with exactly its owner.
+export async function hasSoleVoiceOwner(workspaceId: string, sql: Sql): Promise<boolean> {
+  const [membership] = await sql.query<{ eligible: boolean }>(
+    `select count(*) = 1 and count(*) filter (
+              where role = 'owner' and workspace_id = 'personal:' || user_id
+            ) = 1 as eligible
+       from workspace_memberships where workspace_id = $1`,
+    [workspaceId],
+  );
+  return membership?.eligible === true;
+}
+
 export async function ensureVoiceAssistantDraft(
   userId: string,
   workspaceId: string,

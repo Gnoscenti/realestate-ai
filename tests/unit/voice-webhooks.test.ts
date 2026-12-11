@@ -254,20 +254,83 @@ describe("Retell webhook inbox", () => {
     const media = vi.fn(async () => new Response("audio", { headers: { "content-type": "audio/wav" } }));
     vi.stubEnv("VOICE_RECORDING_ORIGIN", "https://signed.example");
     try {
-      await expect(readVoiceRecording(b.userId, a.workspace.id, call.id, a.sql, media)).rejects.toThrow("Workspace not found");
-      expect((await readVoiceRecording(b.userId, b.workspace.id, call.id, a.sql, media)).status).toBe(404);
+      await expect(readVoiceRecording(b.userId, a.workspace.id, call.id, { sql: a.sql, fetchMedia: media })).rejects.toThrow("Workspace not found");
+      expect((await readVoiceRecording(b.userId, b.workspace.id, call.id, { sql: a.sql, fetchMedia: media })).status).toBe(404);
       expect(media).not.toHaveBeenCalled();
-      const stream = await readVoiceRecording(a.userId, a.workspace.id, call.id, a.sql, media);
+      const stream = await readVoiceRecording(a.userId, a.workspace.id, call.id, { sql: a.sql, fetchMedia: media });
       expect(stream.status).toBe(200);
       expect(stream.headers.get("cache-control")).toContain("no-store");
       expect(await stream.text()).toBe("audio");
       await a.sql.query("update voice_calls set provider_recording_expires_at = now() where id = $1", [call.id]);
-      expect((await readVoiceRecording(a.userId, a.workspace.id, call.id, a.sql, media)).status).toBe(404);
+      expect((await readVoiceRecording(a.userId, a.workspace.id, call.id, { sql: a.sql, fetchMedia: media })).status).toBe(404);
       expect((await listVoiceCalls(a.userId, a.workspace.id, {}, a.sql)).calls[0].recordingUrl).toBeNull();
       expect(media).toHaveBeenCalledTimes(1);
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it("proxies media ranges for a trusted recording and preserves unsatisfiable ranges", async () => {
+    vi.stubEnv("VOICE_RECORDING_ORIGIN", "https://signed.example/");
+    const target = await voiceTarget();
+    const runtime = new RetellVoiceRuntime({ apiKey, voiceId: "unused" });
+    const raw = JSON.stringify({
+      event: "call_analyzed",
+      call: {
+        call_id: `call_${randomUUID()}`, agent_id: target.agentId, to_number: target.e164,
+        recording_url: "https://SIGNED.EXAMPLE:443/test.wav",
+        call_analysis: { custom_analysis_data: { recording_consent: "accepted" } },
+      },
+    });
+    const event = await acceptRetellWebhook(raw, signed(raw), runtime, target.sql);
+    await processAcceptedRetellWebhook(event.eventKey, target.sql);
+    const { calls: [call] } = await listVoiceCalls(target.userId, target.workspace.id, {}, target.sql);
+    expect(call.recordingAvailable).toBe(true);
+
+    const media = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response("di", {
+        status: 206,
+        headers: { "content-type": "audio/wav", "accept-ranges": "bytes", "content-range": "bytes 2-3/5", "content-length": "2" },
+      }))
+      .mockResolvedValueOnce(new Response(null, { status: 416, headers: { "content-range": "bytes */5" } }));
+    const seek = (range: string) => readVoiceRecording(target.userId, target.workspace.id, call.id, {
+      range, sql: target.sql, fetchMedia: media,
+    });
+    const partial = await seek("bytes=2-3");
+    expect(new Headers(media.mock.calls[0]?.[1]?.headers).get("range")).toBe("bytes=2-3");
+    expect(partial.status).toBe(206);
+    expect(partial.headers.get("content-range")).toBe("bytes 2-3/5");
+    expect(partial.headers.get("content-length")).toBe("2");
+    expect(partial.headers.get("accept-ranges")).toBe("bytes");
+    expect(await partial.text()).toBe("di");
+
+    const pastEnd = await seek("bytes=10-");
+    expect(new Headers(media.mock.calls[1]?.[1]?.headers).get("range")).toBe("bytes=10-");
+    expect(pastEnd.status).toBe(416);
+    expect(pastEnd.headers.get("content-range")).toBe("bytes */5");
+  });
+
+  it.each([
+    { event: "call_ended", timing: { start_timestamp: 1714608475945, end_timestamp: 1714608491736 }, seconds: 16 },
+    { event: "call_analyzed", timing: { call_status: "not_connected" }, seconds: 0 },
+    { event: "call_ended", timing: { call_status: "ended", end_timestamp: 1714608491736 }, seconds: null },
+    { event: "call_ended", timing: { start_timestamp: 1714608491736, end_timestamp: 1714608475945 }, seconds: null },
+  ])("settles $event with timing $timing as $seconds seconds", async ({ event, timing, seconds }) => {
+    const target = await voiceTarget();
+    const callId = `call_${randomUUID()}`;
+    const raw = JSON.stringify({ event, call: {
+      call_id: callId, agent_id: target.agentId, to_number: target.e164, ...timing,
+    } });
+    const runtime = new RetellVoiceRuntime({ apiKey, voiceId: "unused" });
+    const accepted = await acceptRetellWebhook(raw, signed(raw), runtime, target.sql);
+    expect((await processAcceptedRetellWebhook(accepted.eventKey, target.sql)).completed).toBe(1);
+    const rows = await target.sql.query(
+      `select c.duration_seconds, u.billable_seconds from voice_calls c
+         left join voice_usage_ledger u on u.call_id = c.id and u.workspace_id = c.workspace_id
+        where c.workspace_id = $1 and c.retell_call_id = $2`,
+      [target.workspace.id, callId],
+    );
+    expect(rows).toMatchObject([{ duration_seconds: seconds, billable_seconds: seconds }]);
   });
 
   it("pauses new calls when completed-call usage reaches the allowance", async () => {
@@ -474,7 +537,7 @@ describe("Retell webhook inbox", () => {
       from_number: null,
     });
     const media = vi.fn();
-    expect((await readVoiceRecording(target.userId, target.workspace.id, calls.calls[0].id, target.sql, media)).status).toBe(404);
+    expect((await readVoiceRecording(target.userId, target.workspace.id, calls.calls[0].id, { sql: target.sql, fetchMedia: media })).status).toBe(404);
     expect(media).not.toHaveBeenCalled();
 
     let deletedCallId: string | null = null;

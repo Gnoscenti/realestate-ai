@@ -16,6 +16,7 @@ function policyRuntime(): VoiceRuntimeProvider {
 interface PolicyRow {
   workspace_id: string;
   assistant_id: string;
+  provisioning_identity: string;
   assistant_status: "draft" | "provisioning" | "active" | "paused" | "failed" | "canceled";
   provider_agent_id: string | null;
   blocked_reason: string | null;
@@ -35,7 +36,7 @@ export interface VoicePolicyReconciliationResult {
 
 async function loadPolicyRows(workspaceId: string, sql: Sql): Promise<PolicyRow[]> {
   return sql.query<PolicyRow>(
-    `select a.workspace_id, a.id as assistant_id,
+    `select a.workspace_id, a.id as assistant_id, a.provisioning_identity,
             a.status as assistant_status, a.provider_agent_id, a.blocked_reason,
             p.id as phone_id, p.status as phone_status, p.e164,
             p.retell_imported_at, p.retell_binding_intent_at
@@ -108,7 +109,10 @@ async function reconcileOneWorkspace(
             );
             provider ??= policyRuntime();
             await lease.assertOwned();
-            await provider.unbindInboundNumber({ e164: row.e164 as string });
+            await provider.unbindInboundNumber({
+              e164: row.e164 as string,
+              expectedNickname: row.retell_imported_at ? undefined : `cloud-realtor:${row.provisioning_identity}`,
+            });
             await lease.assertOwned();
             await sql.query(
               `update voice_phone_numbers
@@ -171,7 +175,10 @@ async function reconcileOneWorkspace(
           for (const row of unboundRows) {
             provider ??= policyRuntime();
             await lease.assertOwned();
-            await provider.unbindInboundNumber({ e164: row.e164 as string });
+            await provider.unbindInboundNumber({
+              e164: row.e164 as string,
+              expectedNickname: row.retell_imported_at ? undefined : `cloud-realtor:${row.provisioning_identity}`,
+            });
             await lease.assertOwned();
           }
           if ((await getVoiceAllowanceStatus(workspaceId, sql)).state === "active") {

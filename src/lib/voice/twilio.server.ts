@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type {
+  LocalNumberRequest,
   ReservedPhoneNumber,
   SipRoutingResult,
   TelephonyProvider,
@@ -95,12 +96,7 @@ export class TwilioTelephonyProvider implements TelephonyProvider {
     return body;
   }
 
-  async reserveLocalNumber(input: {
-    country: "US";
-    areaCode?: string;
-    idempotencyKey: string;
-    reconcileOnly?: boolean;
-  }): Promise<ReservedPhoneNumber> {
+  async reserveLocalNumber(input: LocalNumberRequest): Promise<ReservedPhoneNumber> {
     const areaCode = input.areaCode ?? this.options.defaultAreaCode;
     if (!areaCode || !/^\d{3}$/.test(areaCode)) {
       throw new Error("A three-digit area code is required to provision a number");
@@ -120,20 +116,29 @@ export class TwilioTelephonyProvider implements TelephonyProvider {
       FriendlyName: friendlyName,
       PageSize: "20",
     });
-    const existing = await this.request<{ incoming_phone_numbers?: TwilioNumber[] }>(
-      `${accountBase}/IncomingPhoneNumbers.json?${query}`,
-      { method: "GET" },
-    );
-    const matching = existing.incoming_phone_numbers?.filter(
-      (number) => number.friendly_name === friendlyName,
-    );
-    if (!matching || matching.length > 1) throw new AmbiguousVoiceProviderMutationError("Twilio number inventory");
-    const found = matching[0];
-    if (found?.sid && found.phone_number) {
-      return { phoneNumberSid: found.sid, e164: found.phone_number };
-    }
-    if (input.reconcileOnly || found) throw new AmbiguousVoiceProviderMutationError("Twilio number purchase");
+    const findReservedNumber = async (): Promise<ReservedPhoneNumber | null> => {
+      const inventory = await this.request<{ incoming_phone_numbers?: TwilioNumber[] }>(
+        `${accountBase}/IncomingPhoneNumbers.json?${query}`, { method: "GET" },
+      );
+      const matches = inventory?.incoming_phone_numbers?.filter(
+        (number) => number.friendly_name === friendlyName,
+      );
+      if (!matches || matches.length > 1) {
+        throw new AmbiguousVoiceProviderMutationError("Twilio number inventory");
+      }
+      const [number] = matches;
+      if (!number) return null;
+      if (!number.sid || !number.phone_number) {
+        throw new AmbiguousVoiceProviderMutationError("Twilio number inventory");
+      }
+      return { phoneNumberSid: number.sid, e164: number.phone_number };
+    };
 
+    const existing = await findReservedNumber();
+    if (existing) return existing;
+    if (input.reconcileOnly) throw new AmbiguousVoiceProviderMutationError("Twilio number purchase");
+
+    await input.setPurchaseAttempted(true);
     let created: TwilioNumber;
     try {
       created = await this.request<TwilioNumber>(
@@ -147,19 +152,12 @@ export class TwilioTelephonyProvider implements TelephonyProvider {
     } catch (error) {
       // A timeout or 5xx can occur after Twilio has charged for the number.
       // Re-list using the deterministic name before allowing a retry.
-      if (error instanceof VoiceProviderError && error.status < 500) throw error;
-      const reconciled = await this.request<{
-        incoming_phone_numbers?: TwilioNumber[];
-      }>(`${accountBase}/IncomingPhoneNumbers.json?${query}`, { method: "GET" }).catch(() => null);
-      const purchased = reconciled?.incoming_phone_numbers?.find(
-        (number) => number.friendly_name === friendlyName,
-      );
-      if (purchased?.sid && purchased.phone_number) {
-        return {
-          phoneNumberSid: purchased.sid,
-          e164: purchased.phone_number,
-        };
+      if (error instanceof VoiceProviderError && [400, 401, 403, 404, 422, 429].includes(error.status)) {
+        await input.setPurchaseAttempted(false);
+        throw error;
       }
+      const purchased = await findReservedNumber().catch(() => null);
+      if (purchased) return purchased;
       throw new AmbiguousVoiceProviderMutationError("Twilio number purchase", { cause: error });
     }
     if (!created.sid || !created.phone_number) {

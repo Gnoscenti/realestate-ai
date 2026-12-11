@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { getAgentProfile } from "@/lib/workspaces/repository.server";
 import { getSql, type Sql } from "@/lib/db";
 import { reportVoiceOperationalEvent } from "./monitoring.server";
 import { createLiveVoiceProviders } from "./live-providers.server";
@@ -10,11 +11,13 @@ import { composeAndSaveVoicePrompt } from "./prompt.server";
 import type { TelephonyProvider, VoiceRuntimeProvider } from "./providers.server";
 import {
   ensureVoiceAssistantDraft,
+  hasSoleVoiceOwner,
   requireSoloVoiceWorkspace,
   getLatestPromptVersion,
   getVoiceSetup,
 } from "./repository.server";
 import {
+  northAmericanPhone,
   provisionVoiceInputSchema,
   type ProvisionVoiceInput,
   type VoicePromptCustomization,
@@ -307,19 +310,20 @@ async function blockJobForPolicy(
   reason: string,
   sql: Sql,
   lease: VoiceWorkspaceMutationLease,
+  message = "Voice billing or allowance must be resolved before setup can continue.",
 ): Promise<void> {
   const rows = await fencedQuery<{ id: string }>(lease, sql,
     `update voice_provisioning_jobs
         set state = $1, error_code = $2,
             step = case when step = 'activate' then 'bind_number' else step end,
             worker_token = null,
-            error_message = 'Voice billing or allowance must be resolved before setup can continue.',
+            error_message = $6,
             lease_expires_at = null, next_attempt_at = now() + interval '15 minutes',
             updated_at = now()
       where id = $3 and workspace_id = $4 and state = 'running'
         and worker_token = $5
       returning id`,
-    [state, reason, job.id, job.workspace_id, job.worker_token],
+    [state, reason, job.id, job.workspace_id, job.worker_token, message],
   );
   if (!rows[0]) throw new VoiceWorkspaceMutationLeaseLostError(job.workspace_id);
   await fencedQuery(lease, sql,
@@ -374,7 +378,10 @@ async function pauseVoiceRouteForPolicy(
   if (phone && shouldUnbind) {
     await lease.assertOwned();
     try {
-      await providers.voice.unbindInboundNumber({ e164: phone.e164 });
+      await providers.voice.unbindInboundNumber({
+        e164: phone.e164,
+        expectedNickname: phone.retell_imported_at ? undefined : `cloud-realtor:${job.provisioning_identity}`,
+      });
     } catch (unbindError) {
       // Local state is already fail-closed. Keep the durable intent so the
       // owning worker retries the idempotent unbind rather than showing live.
@@ -476,6 +483,16 @@ export async function provisionVoiceAssistant(
   const existingSetup = await getVoiceSetup(userId, input.workspaceId, sql);
   if (existingSetup.assistant.status === "active" && existingSetup.phoneNumber) {
     return { state: "active", setup: existingSetup };
+  }
+
+  if (!(await hasSoleVoiceOwner(input.workspaceId, sql))) {
+    return { state: "setup_required", reason: "VOICE_SOLE_MEMBERSHIP_REQUIRED", setup: existingSetup };
+  }
+  if (!existingSetup.phoneNumber && !existingSetup.provisioningState) {
+    const profile = await getAgentProfile(userId, input.workspaceId, sql);
+    if (!northAmericanPhone(profile?.businessPhone)) {
+      return { state: "setup_required", reason: "VOICE_BUSINESS_PHONE_REQUIRED", setup: existingSetup };
+    }
   }
 
   let prompt = await getLatestPromptVersion(userId, input.workspaceId, sql);
@@ -602,6 +619,14 @@ async function advanceJobOneStep(
   lease: VoiceWorkspaceMutationLease,
 ): Promise<"advanced" | "blocked"> {
   await requireSoloVoiceWorkspace(job.requested_by_user_id, job.workspace_id, sql);
+  // A previously attempted purchase still needs its inventory result recorded.
+  const recoveringPurchase = job.step === "reserve_number" && job.number_purchase_attempted_at;
+  if (job.operation === "provision_number" && !recoveringPurchase &&
+      !(await hasSoleVoiceOwner(job.workspace_id, sql))) {
+    await blockJobForPolicy(job, "setup_required", "VOICE_SOLE_MEMBERSHIP_REQUIRED", sql, lease,
+      "Number assignment requires a personal workspace with only its owner.");
+    return "blocked";
+  }
   const allowance = await getVoiceAllowanceStatus(job.workspace_id, sql);
   if (allowance.state !== "active") {
     await pauseJobForPolicy(job, allowance, providers, sql, lease);
@@ -865,6 +890,14 @@ async function advanceJobOneStep(
     }
     let phone = await activeOrProvisioningPhone(job.workspace_id, job.assistant_id, sql);
     if (!phone) {
+      if (!job.number_purchase_attempted_at) {
+        const profile = await getAgentProfile(job.requested_by_user_id, job.workspace_id, sql);
+        if (!northAmericanPhone(profile?.businessPhone)) {
+          await blockJobForPolicy(job, "setup_required", "VOICE_BUSINESS_PHONE_REQUIRED", sql, lease,
+            "Save the original business phone in your profile before purchasing a number.");
+          return "blocked";
+        }
+      }
       const recheck = await getVoiceAllowanceStatus(job.workspace_id, sql);
       if (recheck.state !== "active") {
         await blockJobForPolicy(job,
@@ -873,18 +906,20 @@ async function advanceJobOneStep(
         return "blocked";
       }
       await lease.assertOwned();
-      const marked = await fencedQuery<{ id: string }>(lease, sql,
-        `update voice_provisioning_jobs
-            set number_purchase_attempted_at = coalesce(number_purchase_attempted_at, now())
-          where id=$1 and workspace_id=$2 and state='running' and worker_token=$3
-          returning id`, [job.id, job.workspace_id, job.worker_token],
-      );
-      if (!marked[0]) throw new VoiceWorkspaceMutationLeaseLostError(job.workspace_id);
       const reserved = await providers.telephony.reserveLocalNumber({
         country: "US",
         areaCode: requestedAreaCode,
         idempotencyKey: job.provisioning_identity,
         reconcileOnly: Boolean(job.number_purchase_attempted_at),
+        async setPurchaseAttempted(attempted) {
+          const marked = await fencedQuery<{ id: string }>(lease, sql,
+            `update voice_provisioning_jobs
+                set number_purchase_attempted_at = case when $4 then now() else null end
+              where id = $1 and workspace_id = $2 and state = 'running' and worker_token = $3
+              returning id`, [job.id, job.workspace_id, job.worker_token, attempted],
+          );
+          if (!marked[0]) throw new VoiceWorkspaceMutationLeaseLostError(job.workspace_id);
+        },
       });
       await lease.assertOwned();
       await fencedQuery(lease, sql,
@@ -1042,7 +1077,10 @@ async function advanceJobOneStep(
       if (providerMayBeBound && !lost) {
         try {
           await lease.assertOwned();
-          await providers.voice.unbindInboundNumber({ e164: phone.e164 });
+          await providers.voice.unbindInboundNumber({
+            e164: phone.e164,
+            expectedNickname: phone.retell_imported_at ? undefined : `cloud-realtor:${job.provisioning_identity}`,
+          });
           await lease.assertOwned();
           await fencedQuery(lease, sql,
             `update voice_phone_numbers

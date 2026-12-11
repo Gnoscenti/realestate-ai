@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { getSql, type Sql } from "../../src/lib/db";
 import type {
+  LocalNumberRequest,
   SipRoutingResult,
   VoiceRuntimeAgentInput,
   VoiceRuntimeAgentResult,
@@ -12,6 +13,7 @@ import {
   drainPendingVoiceStripePolicies,
   type ResolvedVoiceBillingEvent,
 } from "../../src/lib/voice/billing.server";
+import { getVoiceConsoleState } from "../../src/lib/voice/console.server";
 import { reconcileVoicePolicies } from "../../src/lib/voice/maintenance.server";
 import {
   advanceMyVoiceProvisioning,
@@ -19,6 +21,8 @@ import {
   retryReviewedVoiceDeadLetter,
   saveAndSyncVoicePrompt,
 } from "../../src/lib/voice/provisioning.server";
+import { RetellVoiceRuntime } from "../../src/lib/voice/retell.server";
+import { TwilioTelephonyProvider } from "../../src/lib/voice/twilio.server";
 import { withVoiceWorkspaceMutationLease } from "../../src/lib/voice/workspace-mutation-lease.server";
 import {
   ensurePersonalWorkspace,
@@ -103,7 +107,8 @@ function mockProviders() {
         },
       },
       telephony: {
-        async reserveLocalNumber(input: { idempotencyKey: string }) {
+        async reserveLocalNumber(input: LocalNumberRequest) {
+          await input.setPurchaseAttempted(true);
           calls.reserveKeys.push(input.idempotencyKey);
           const subscriber = String(
             (phoneSeed + calls.reserveKeys.length - 1) % 10_000_000,
@@ -143,6 +148,7 @@ async function entitledWorkspace(verified = true) {
   await saveAgentProfile(userId, workspace.id, {
     displayName: "Jordan Agent",
     businessName: "Jordan Realty",
+    businessPhone: "(503) 555-0123",
     timezone: "America/Los_Angeles",
   });
   const sql = await getSql();
@@ -225,6 +231,73 @@ describe("voice provisioning policy", () => {
     expect(calls.reserveKeys).toHaveLength(0);
   });
 
+  it("requires an admissible forwarding line before queuing or purchasing a number", async () => {
+    const { userId, workspace, sql } = await entitledWorkspace();
+    const { providers, calls } = mockProviders();
+    const input = {
+      workspaceId: workspace.id,
+      idempotencyKey: "purchase-request-business-line",
+      areaCode: "503",
+      confirmation: "PROVISION_NUMBER" as const,
+    };
+    const setPhone = (value: string | null) => sql.query(
+      "update agent_profiles set business_phone = $2 where workspace_id = $1",
+      [workspace.id, value],
+    );
+    await setPhone(null);
+    expect((await getVoiceConsoleState(userId, workspace.id, sql)).profile.ready).toBe(false);
+    expect(await provisionVoiceAssistant(userId, input, providers, sql))
+      .toMatchObject({ state: "setup_required", reason: "VOICE_BUSINESS_PHONE_REQUIRED" });
+    expect(await sql.query("select id from voice_provisioning_jobs where workspace_id = $1", [workspace.id]))
+      .toHaveLength(0);
+
+    await setPhone("(503) 555-0100");
+    expect((await getVoiceConsoleState(userId, workspace.id, sql)).profile.ready).toBe(true);
+    expect((await provisionVoiceAssistant(userId, input, providers, sql)).state).toBe("queued");
+    await setPhone("555-0100");
+    await finishProvisioning(userId, workspace.id, providers, sql);
+    expect(calls.reserveKeys).toHaveLength(0);
+    expect(await sql.query("select state, error_code from voice_provisioning_jobs where workspace_id = $1", [workspace.id]))
+      .toEqual([{ state: "setup_required", error_code: "VOICE_BUSINESS_PHONE_REQUIRED" }]);
+
+    await setPhone("+15035550100");
+    await sql.query("update voice_provisioning_jobs set next_attempt_at = now() where workspace_id = $1", [workspace.id]);
+    await finishProvisioning(userId, workspace.id, providers, sql);
+    expect(calls.reserveKeys).toHaveLength(1);
+  });
+
+  it("holds new number assignments while a personal workspace has another member", async () => {
+    const { userId, workspace, sql } = await entitledWorkspace();
+    const { providers, calls } = mockProviders();
+    const input = {
+      workspaceId: workspace.id, idempotencyKey: "purchase-request-solo",
+      areaCode: "503", confirmation: "PROVISION_NUMBER" as const,
+    };
+    const member = `extra-${randomUUID()}`;
+    const addMember = () => sql.query(
+      "insert into workspace_memberships (workspace_id, user_id, role) values ($1,$2,'member')",
+      [workspace.id, member],
+    );
+    await addMember();
+    expect((await getVoiceConsoleState(userId, workspace.id, sql)).entitlement).toMatchObject({
+      state: "active", canProvision: false, reason: "VOICE_SOLE_MEMBERSHIP_REQUIRED",
+    });
+    expect(await provisionVoiceAssistant(userId, input, providers, sql))
+      .toMatchObject({ state: "setup_required", reason: "VOICE_SOLE_MEMBERSHIP_REQUIRED" });
+    expect(await sql.query("select id from voice_provisioning_jobs where workspace_id = $1", [workspace.id]))
+      .toHaveLength(0);
+
+    await sql.query("delete from workspace_memberships where workspace_id = $1 and user_id = $2",
+      [workspace.id, member]);
+    expect((await provisionVoiceAssistant(userId, input, providers, sql)).state).toBe("queued");
+    await addMember();
+    await finishProvisioning(userId, workspace.id, providers, sql);
+    expect(await sql.query("select state, error_code from voice_provisioning_jobs where workspace_id = $1", [workspace.id]))
+      .toEqual([{ state: "setup_required", error_code: "VOICE_SOLE_MEMBERSHIP_REQUIRED" }]);
+    expect(calls.createAgent).toHaveLength(0);
+    expect(calls.reserveKeys).toHaveLength(0);
+  });
+
   it("queues without provider calls, then advances one recoverable step at a time", async () => {
     const { userId, workspace, sql } = await entitledWorkspace();
     const { providers, calls } = mockProviders();
@@ -264,6 +337,55 @@ describe("voice provisioning policy", () => {
     expect(calls.reserveKeys[0]).toBe(
       queued.setup.assistant.provisioningIdentity,
     );
+  });
+
+  it("retries an inventory timeout and a rejected purchase with a new purchase attempt", async () => {
+    const { userId, workspace, sql } = await entitledWorkspace();
+    const { providers } = mockProviders();
+    const hasPurchaseMarker = async () => {
+      const [row] = await sql.query<{ attempted: boolean }>(
+        `select number_purchase_attempted_at is not null as attempted
+           from voice_provisioning_jobs where workspace_id = $1`, [workspace.id],
+      );
+      return row.attempted;
+    };
+    let inventoryReads = 0;
+    let purchases = 0;
+    const markerDuringPurchase: boolean[] = [];
+    const telephony = new TwilioTelephonyProvider({
+      accountSid: "AC1", username: "SK1", password: "test",
+      async fetchImpl(_request, init) {
+        if (init?.method === "GET") {
+          if (++inventoryReads === 1) throw new Error("inventory timed out");
+          return Response.json({ incoming_phone_numbers: [] });
+        }
+        markerDuringPurchase.push(await hasPurchaseMarker());
+        if (++purchases === 1) return Response.json({}, { status: 429 });
+        return Response.json({ sid: `PN${randomUUID()}`, phone_number: "+15035551234" });
+      },
+    });
+    providers.telephony.reserveLocalNumber = telephony.reserveLocalNumber.bind(telephony);
+    await provisionVoiceAssistant(userId, {
+      workspaceId: workspace.id, idempotencyKey: "purchase-marker-retries",
+      areaCode: "503", confirmation: "PROVISION_NUMBER",
+    }, providers, sql);
+    for (let step = 0; step < 4; step++) {
+      await advanceMyVoiceProvisioning(userId, workspace.id, providers, sql);
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const failed = await advanceMyVoiceProvisioning(userId, workspace.id, providers, sql);
+      expect(failed.worker.retried).toBe(1);
+      expect(await hasPurchaseMarker()).toBe(false);
+      await sql.query(
+        "update voice_provisioning_jobs set next_attempt_at = now() where workspace_id = $1",
+        [workspace.id],
+      );
+    }
+    const recovered = await advanceMyVoiceProvisioning(userId, workspace.id, providers, sql);
+    expect(recovered.worker.advanced).toBe(1);
+    expect(markerDuringPurchase).toEqual([true, true]);
+    expect(inventoryReads).toBe(3);
+    expect(await hasPurchaseMarker()).toBe(true);
   });
 
   it("stores immutable prompt versions and queues a rebind without another purchase", async () => {
@@ -379,6 +501,53 @@ describe("voice provisioning policy", () => {
       alert_state: "sent",
       notifications: 1,
     });
+  });
+
+  it("checks import ownership before compensating a bind or recovering its surviving intent", async () => {
+    const { userId, workspace, sql } = await entitledWorkspace();
+    const { providers } = mockProviders();
+    const queued = await provisionVoiceAssistant(userId, {
+      workspaceId: workspace.id, idempotencyKey: "purchase-bind-ownership",
+      areaCode: "503", confirmation: "PROVISION_NUMBER",
+    }, providers, sql);
+    for (let step = 0; step < 6; step++) {
+      await advanceMyVoiceProvisioning(userId, workspace.id, providers, sql);
+    }
+    const readPhone = async () => {
+      const [row] = await sql.query<{ e164: string; pending: boolean }>(
+        `select e164, retell_binding_intent_at is not null as pending
+           from voice_phone_numbers where workspace_id = $1`, [workspace.id],
+      );
+      return row;
+    };
+    const { e164 } = await readPhone();
+    let nickname = "different-provisioning-identity";
+    const methods: string[] = [];
+    const runtime = new RetellVoiceRuntime({
+      apiKey: "test", voiceId: "test", inboundWebhookUrl: providers.webhookUrl,
+      async fetchImpl(_url, init) {
+        const method = init?.method ?? "GET";
+        methods.push(method);
+        if (method === "POST") return Response.json({}, { status: 409 });
+        if (method === "GET") return Response.json({ phone_number: e164, nickname });
+        return new Response(null, { status: 204 });
+      },
+    });
+    const failed = await advanceMyVoiceProvisioning(
+      userId, workspace.id, { ...providers, voice: runtime }, sql,
+    );
+    expect(failed.worker.deadLettered).toBe(1);
+    expect(methods).toEqual(["POST", "GET", "GET"]);
+    expect((await readPhone()).pending).toBe(true);
+
+    expect((await reconcileVoicePolicies(sql, runtime, workspace.id)).failed).toBe(1);
+    expect(methods).toEqual(["POST", "GET", "GET", "GET"]);
+    expect((await readPhone()).pending).toBe(true);
+
+    nickname = `cloud-realtor:${queued.setup.assistant.provisioningIdentity}`;
+    expect((await reconcileVoicePolicies(sql, runtime, workspace.id)).failed).toBe(0);
+    expect(methods.slice(-2)).toEqual(["GET", "PATCH"]);
+    expect((await readPhone()).pending).toBe(false);
   });
 
   it("compensates a bind whose durable marker fails and safely retries its intent", async () => {

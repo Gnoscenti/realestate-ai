@@ -480,6 +480,13 @@ export class RetellVoiceRuntime implements VoiceRuntimeProvider {
     );
   }
 
+  private async matchesImportedNumber(e164: string, nickname: string): Promise<boolean> {
+    const number = await this.request<{ phone_number?: string; nickname?: string }>(
+      `/get-phone-number/${encodeURIComponent(e164)}`, { method: "GET" },
+    );
+    return number?.phone_number === e164 && number.nickname === nickname;
+  }
+
   async importAndBindInboundNumber(input: {
     e164: string;
     terminationUri: string;
@@ -509,16 +516,13 @@ export class RetellVoiceRuntime implements VoiceRuntimeProvider {
       ) {
         throw error;
       }
-      let existing;
+      let matches;
       try {
-        existing = await this.request<{ phone_number?: string; nickname?: string }>(
-          `/get-phone-number/${encodeURIComponent(input.e164)}`,
-          { method: "GET" },
-        );
+        matches = await this.matchesImportedNumber(input.e164, input.nickname);
       } catch {
         throw error;
       }
-      if (existing.phone_number !== input.e164 || existing.nickname !== input.nickname) {
+      if (!matches) {
         throw new AmbiguousVoiceProviderMutationError("Retell phone ownership");
       }
     }
@@ -538,8 +542,12 @@ export class RetellVoiceRuntime implements VoiceRuntimeProvider {
     );
   }
 
-  async unbindInboundNumber(input: { e164: string }): Promise<void> {
+  async unbindInboundNumber(input: { e164: string; expectedNickname?: string }): Promise<void> {
     try {
+      if (input.expectedNickname !== undefined &&
+          !await this.matchesImportedNumber(input.e164, input.expectedNickname)) {
+        throw new AmbiguousVoiceProviderMutationError("Retell phone ownership");
+      }
       await this.request(
         `/update-phone-number/${encodeURIComponent(input.e164)}`,
         {

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { getSql, type Sql } from "@/lib/db";
-import { requireSoloVoiceWorkspace } from "./repository.server";
-import { getRetellWebhookApiKey, getVoiceEnvironment } from "./config.server";
+import { hasSoleVoiceOwner, requireSoloVoiceWorkspace } from "./repository.server";
+import { getRetellWebhookApiKey, getVoiceEnvironment, getVoiceRecordingOrigin } from "./config.server";
 import { isVoiceAlertingConfigured } from "./monitoring.server";
 import { VOICE_BETA_ALLOWANCE_SECONDS } from "./policy.server";
 
@@ -54,20 +54,34 @@ export interface StripeSubscriptionLike {
   items?: { data?: StripeSubscriptionItemLike[] } | null;
 }
 
+interface StripeInvoiceLineLike {
+  id: string;
+  pricing?: { price_details?: { price?: string | { id?: string } } | null } | null;
+  price?: string | { id?: string } | null;
+}
+
 export interface StripeInvoiceLike {
   id: string;
+  customer?: string | { id?: string } | null;
+  livemode?: boolean;
   paid?: boolean;
   status?: string | null;
   period_start?: number;
   period_end?: number;
+  lines?: {
+    has_more: boolean;
+    data: StripeInvoiceLineLike[];
+  };
   parent?: {
     type?: string;
     subscription_details?: {
       subscription?: string | { id?: string } | null;
+      metadata?: Metadata | null;
     } | null;
   } | null;
   // Backward compatibility for webhook endpoints pinned before 2025-03-31.
   subscription?: string | { id?: string } | null;
+  subscription_details?: { metadata?: Metadata | null } | null;
 }
 
 export interface StripeEventLike {
@@ -102,6 +116,7 @@ export interface StripeClientLike {
   };
   invoices: {
     retrieve(id: string): Promise<StripeInvoiceLike>;
+    listLineItems(id: string, params: { starting_after: string; limit: number }): AsyncIterable<StripeInvoiceLineLike>;
   };
   webhooks: {
     constructEvent(
@@ -207,12 +222,28 @@ async function getBillingBinding(
   return rows[0] ?? null;
 }
 
+async function invoiceIncludesPrice(invoice: StripeInvoiceLike, priceId: string, stripe: StripeClientLike) {
+  const lines = invoice.lines;
+  if (!lines) return false;
+  const matches = (line: StripeInvoiceLineLike) =>
+    objectId(line.pricing?.price_details?.price ?? line.price) === priceId;
+  if (lines.data.some(matches)) return true;
+  const lastLineId = lines.data.at(-1)?.id;
+  if (!lines.has_more || !lastLineId) return false;
+  for await (const line of stripe.invoices.listLineItems(invoice.id, { starting_after: lastLineId, limit: 100 })) {
+    if (matches(line)) return true;
+  }
+  return false;
+}
+
 // Enrollment is separate from servicing existing subscriptions. A staged
 // rollout needs a signed invoice receipt from this database and Stripe mode.
 async function betaCheckoutVerified(
   userId: string,
+  workspaceId: string,
   config: VoiceStripeConfig,
   sql: Sql,
+  stripeOverride?: StripeClientLike,
 ): Promise<boolean> {
   const invited = envValue("VOICE_BETA_INVITED_USER_IDS")
     ?.split(",")
@@ -222,19 +253,26 @@ async function betaCheckoutVerified(
     !invited ||
     !eventId ||
     !isVoiceAlertingConfigured() ||
+    !getVoiceRecordingOrigin() ||
     !envValue("CRON_SECRET") ||
     (process.env.VERCEL_ENV === "production" && !config.expectedLivemode)
   ) {
     return false;
   }
+  if (!(await hasSoleVoiceOwner(workspaceId, sql))) return false;
   try {
     getVoiceEnvironment();
     getRetellWebhookApiKey();
   } catch {
     return false;
   }
-  const rows = await sql.query<{ ok: boolean }>(
-    `select true as ok
+  const rows = await sql.query<{
+    object_id: string | null;
+    workspace_id: string;
+    stripe_subscription_id: string;
+    stripe_customer_id: string;
+  }>(
+    `select e.object_id, e.workspace_id, e.stripe_subscription_id, e.stripe_customer_id
        from voice_stripe_events e
        join workspace_entitlements b on b.workspace_id = e.workspace_id
          and b.product = 'voice_assistant'
@@ -246,7 +284,30 @@ async function betaCheckoutVerified(
         and b.stripe_price_id = $3`,
     [eventId, config.expectedLivemode, config.priceId],
   );
-  return rows[0]?.ok === true;
+  const receipt = rows[0];
+  if (!receipt?.object_id) return false;
+  try {
+    const stripe = stripeOverride ?? await createVoiceStripeClient(config.secretKey);
+    const invoice = await stripe.invoices.retrieve(receipt.object_id);
+    const metadata =
+      invoice.parent?.subscription_details?.metadata ?? invoice.subscription_details?.metadata;
+    // The current subscription may have changed price or workspace since this
+    // invoice was paid. Verify the finalized invoice's own metadata and lines.
+    return (
+      invoice.id === receipt.object_id &&
+      invoice.status === "paid" &&
+      invoice.livemode === config.expectedLivemode &&
+      objectId(invoice.customer) === receipt.stripe_customer_id &&
+      subscriptionIdFromInvoice(invoice) === receipt.stripe_subscription_id &&
+      metadata?.product === VOICE_BILLING_PRODUCT &&
+      metadata.workspace_id === receipt.workspace_id &&
+      receipt.workspace_id === `personal:${metadata.user_id}` &&
+      await invoiceIncludesPrice(invoice, config.priceId, stripe)
+    );
+  } catch {
+    console.error("[voice-billing] beta invoice verification failed");
+    return false;
+  }
 }
 
 export async function getVoiceBillingAvailability(
@@ -281,7 +342,7 @@ export async function getVoiceBillingAvailability(
     config &&
     !existingSubscription &&
     !binding?.customer_shared &&
-    (await betaCheckoutVerified(userId, config, sql))
+    (await betaCheckoutVerified(userId, workspace.id, config, sql, stripeOverride))
   ) {
     try {
       const stripe = stripeOverride ?? await createVoiceStripeClient(config.secretKey);
@@ -377,7 +438,7 @@ export async function createVoiceCheckoutSession(
       "Voice checkout is unavailable until Stripe price and webhook settings are configured.",
     );
   }
-  if (!(await betaCheckoutVerified(input.userId, config, sql))) {
+  if (!(await betaCheckoutVerified(input.userId, workspace.id, config, sql, deps.stripe))) {
     throw new Error("Voice Assistant beta enrollment is closed for this account.");
   }
   const binding = await getBillingBinding(workspace.id, sql);

@@ -73,6 +73,8 @@ import {
 } from "@/lib/demo-mode";
 import { demoVoiceConsoleState } from "@/lib/voice/demo-console";
 
+const soleMembershipMessage = "This workspace has another member. The voice beta requires a personal workspace with only its owner.";
+
 function errorMessage(error: unknown): string {
   if (isDemoModeError(error)) return DEMO_LOCKED_MESSAGE;
   if (error instanceof Error && error.message.trim()) return error.message;
@@ -174,8 +176,9 @@ function SetupSummary({ state }: { state: VoiceConsoleState }) {
           </CardTitle>
         </CardHeader>
         <CardContent className="text-xs leading-relaxed text-[var(--color-fg-muted)]">
-          Forwarding readiness requires a completed call from your business line
-          and the consent and rollback checks under Forward &amp; test.
+          {state.entitlement.reason === "VOICE_SOLE_MEMBERSHIP_REQUIRED"
+            ? soleMembershipMessage
+            : "Use a second phone to call your business line twice. Accept consent on one forwarded call and decline on the other, then complete Forward & test."}
         </CardContent>
       </Card>
       <Card>
@@ -270,8 +273,8 @@ function VoiceBillingPanel({
           Voice Assistant billing
         </CardTitle>
         <CardDescription>
-          $23 USD each month includes {state.billing.includedMinutes}
-          inbound AI minutes for this workspace. New calls pause at the limit.
+          $23 USD each month includes {state.billing.includedMinutes} inbound AI
+          minutes for this workspace. New calls pause at the limit.
           There are no overage charges.
         </CardDescription>
       </CardHeader>
@@ -375,8 +378,13 @@ function ProvisioningPanel({
         (progressed?.assistant.status === "active" && progressed.phoneNumber)
       ) {
         toast.success("AI number provisioned. Finish forwarding and test it.");
+      } else if (result.reason === "VOICE_SOLE_MEMBERSHIP_REQUIRED" ||
+                 progressed?.assistant.blockedReason === "VOICE_SOLE_MEMBERSHIP_REQUIRED") {
+        toast.error(soleMembershipMessage);
       } else if (result.state === "setup_required") {
-        toast.error("Billing setup is incomplete. No number was purchased.");
+        toast.error(result.reason === "VOICE_BUSINESS_PHONE_REQUIRED"
+          ? "Save your original business phone in your profile before requesting a number."
+          : "Billing setup is incomplete. No number was purchased.");
       } else if (result.state === "blocked") {
         toast.error("Voice activation is blocked by billing or allowance policy.");
       } else {
@@ -408,8 +416,8 @@ function ProvisioningPanel({
       <CardContent className="space-y-4">
         {!state.profile.ready ? (
           <div className="rounded-[var(--radius-md)] border border-[color-mix(in_oklab,var(--color-warning)_35%,var(--color-border))] bg-[var(--color-warning-soft)] p-3 text-sm">
-            Add your agent or business name before activation so callers hear
-            the correct identity.
+            Save your agent or business name and the phone number that will forward
+            missed calls. Include its three-digit area code in your profile.
             <Button
               type="button"
               variant="outline"
@@ -426,15 +434,19 @@ function ProvisioningPanel({
         ) : null}
         {!state.entitlement.canProvision ? (
           <div className="rounded-[var(--radius-md)] border border-[var(--color-border)] p-3 text-sm text-[var(--color-fg-muted)]">
-            {state.entitlement.state === "setup_required"
+            {state.entitlement.reason === "VOICE_SOLE_MEMBERSHIP_REQUIRED"
+              ? soleMembershipMessage
+              : state.entitlement.state === "setup_required"
               ? "Voice billing is not fully connected yet. Number purchase remains locked until a verified Stripe event activates this workspace."
               : state.entitlement.state === "allowance_exhausted"
                 ? "This workspace has reached 200 completed inbound minutes for the verified billing period, so new calls are paused."
                 : "The premium add-on must be active and current before a number can be purchased."}
-            <p className="mt-2 text-xs text-[var(--color-fg-subtle)]">
-              Use the billing panel above. A completed checkout never unlocks
-              provisioning until its signed Stripe webhook is processed.
-            </p>
+            {state.entitlement.reason !== "VOICE_SOLE_MEMBERSHIP_REQUIRED" && (
+              <p className="mt-2 text-xs text-[var(--color-fg-subtle)]">
+                Use the billing panel above. A completed checkout unlocks
+                provisioning after its signed Stripe webhook is processed.
+              </p>
+            )}
           </div>
         ) : null}
         {!activationComplete ? (
@@ -487,7 +499,7 @@ function ProvisioningPanel({
                 busy ||
                 !confirmed ||
                 !state.entitlement.canProvision ||
-                !state.profile.ready ||
+                (!state.profile.ready && !state.setup.phoneNumber) ||
                 !voiceAreaCodePattern.test(areaCode)
               }
               onClick={() => void provision()}
@@ -852,7 +864,7 @@ function ForwardingPanel({
           </CardTitle>
           <CardDescription>
             Enter your original line as the business phone in your profile.
-            Complete each test, then verify the consented call within 30 minutes.
+            Save any carrier or device changes before placing both test calls. Verify the consented call within 30 minutes.
             A call placed directly to the assistant number cannot verify forwarding.
           </CardDescription>
         </CardHeader>

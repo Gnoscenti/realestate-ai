@@ -3,8 +3,9 @@ import { getAgentProfile } from "@/lib/workspaces/repository.server";
 import { isVoiceChecklistComplete } from "./console";
 import { getVoiceBillingAvailability } from "./billing.server";
 import { getVoiceAllowanceStatus } from "./policy.server";
-import { getLatestPromptVersion, getVoiceSetup, requireSoloVoiceWorkspace } from "./repository.server";
+import { getLatestPromptVersion, getVoiceSetup, hasSoleVoiceOwner, requireSoloVoiceWorkspace } from "./repository.server";
 import {
+  northAmericanPhone,
   voicePromptCustomizationSchema,
   voiceSetupChecklistSchema,
   type VoiceConsoleState,
@@ -51,13 +52,14 @@ export async function getVoiceConsoleState(
 ): Promise<VoiceConsoleState> {
   const sql = sqlOverride ?? (await getSql());
   const workspace = await requireSoloVoiceWorkspace(userId, workspaceId, sql);
-  const [profile, setup, prompt, allowance, billing, checklistRows, pushRows] =
+  const [profile, setup, prompt, allowance, billing, soleOwner, checklistRows, pushRows] =
     await Promise.all([
       getAgentProfile(userId, workspace.id, sql),
       getVoiceSetup(userId, workspace.id, sql),
       getLatestPromptVersion(userId, workspace.id, sql),
       getVoiceAllowanceStatus(workspace.id, sql),
       getVoiceBillingAvailability(userId, workspace.id, sql),
+      hasSoleVoiceOwner(workspace.id, sql),
       sql.query<ChecklistRow>(
         `select carrier, device_platform, conditional_forwarding_configured,
                 disclosure_verified, declined_consent_verified,
@@ -97,18 +99,20 @@ export async function getVoiceConsoleState(
   return {
     workspaceId: workspace.id,
     profile: {
-      ready: Boolean(profile?.businessName || profile?.displayName),
+      ready: Boolean((profile?.businessName || profile?.displayName) && northAmericanPhone(profile.businessPhone)),
       label: profile?.businessName ?? profile?.displayName ?? null,
     },
     setup,
     entitlement: {
       ...allowance,
-      canProvision: allowance.state === "active",
+      reason: soleOwner ? allowance.reason : "VOICE_SOLE_MEMBERSHIP_REQUIRED",
+      canProvision: allowance.state === "active" && soleOwner,
     },
     billing,
     customization: prompt?.customization ?? voicePromptCustomizationSchema.parse({}),
     checklist,
     readyForMissedCalls:
+      soleOwner &&
       allowance.state === "active" &&
       setup.assistant.status === "active" &&
       Boolean(setup.phoneNumber) &&
@@ -161,6 +165,12 @@ export async function saveVoiceSetupChecklist(
        call_log_verified = excluded.call_log_verified,
        rollback_understood = excluded.rollback_understood,
        broker_approval_confirmed = excluded.broker_approval_confirmed,
+       forwarding_changed_at = case
+         when voice_setup_checklists.carrier <> excluded.carrier
+           or voice_setup_checklists.device_platform <> excluded.device_platform
+           then now()
+         else voice_setup_checklists.forwarding_changed_at
+       end,
        ready_at = case
          when $12 and voice_setup_checklists.carrier = excluded.carrier
               and voice_setup_checklists.device_platform = excluded.device_platform

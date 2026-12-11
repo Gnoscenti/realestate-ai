@@ -290,6 +290,7 @@ describe("Twilio SIP provisioning", () => {
     const phone = await telephony.reserveLocalNumber({
       country: "US",
       idempotencyKey: "workspace:key",
+      setPurchaseAttempted: vi.fn(),
     });
     const routing = await telephony.configureRetellSipRouting({
       phoneNumberSid: phone.phoneNumberSid,
@@ -315,7 +316,7 @@ describe("Twilio SIP provisioning", () => {
       },
     });
     await expect(telephony.reserveLocalNumber({
-      areaCode: "858", country: "US", idempotencyKey: "fixture-858",
+      areaCode: "858", country: "US", idempotencyKey: "fixture-858", setPurchaseAttempted: vi.fn(),
     })).rejects.toMatchObject({ code: "AMBIGUOUS_PROVIDER_MUTATION" });
   });
 
@@ -326,6 +327,7 @@ describe("Twilio SIP provisioning", () => {
     });
     await expect(telephony.reserveLocalNumber({
       areaCode: "858", country: "US", idempotencyKey: "interrupted", reconcileOnly: true,
+      setPurchaseAttempted: vi.fn(),
     })).rejects.toMatchObject({ code: "AMBIGUOUS_PROVIDER_MUTATION" });
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect(fetchImpl).toHaveBeenCalledWith(expect.stringContaining("FriendlyName="), expect.objectContaining({ method: "GET" }));

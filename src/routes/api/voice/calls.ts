@@ -36,7 +36,9 @@ async function getCalls(request: Request): Promise<Response> {
       if (!recording || recording.length > 240 || hasControlCharacter(recording)) {
         return Response.json({ error: "Invalid call identifier" }, { status: 400 });
       }
-      return await readVoiceRecording(session.user.id, workspaceId, recording);
+      return await readVoiceRecording(session.user.id, workspaceId, recording, {
+        range: request.headers.get("range"),
+      });
     }
     const calls = await listVoiceCalls(session.user.id, workspaceId, {
       limit,

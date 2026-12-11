@@ -53,7 +53,7 @@ describe("signed Retell pre-answer admission", () => {
     const id = randomUUID();
     await f.send(id);
     const before = await countOverdueVoiceCalls(f.sql);
-    await f.sql.query("update voice_call_admissions set admitted_at=now()-interval '1 hour' where provider_call_id=$1", [id]);
+    await f.sql.query("update voice_call_admissions set admitted_at=now()-interval '25 hours' where provider_call_id=$1", [id]);
     expect(await countOverdueVoiceCalls(f.sql)).toBe(before + 1);
     await f.complete(id, 60);
     expect(await countOverdueVoiceCalls(f.sql)).toBe(before);

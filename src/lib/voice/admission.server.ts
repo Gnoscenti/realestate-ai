@@ -1,15 +1,10 @@
 import { getSql, type Sql } from "@/lib/db";
+import { northAmericanPhone } from "./types";
 import { getVoiceAllowanceStatus } from "./policy.server";
 import { verifyRetellSignature } from "./retell.server";
 
 const denied = { call_inbound: { reject: true } } as const;
 const MAX_CALL_SECONDS = 20 * 60;
-
-function northAmericanPhone(value: string | null): string | null {
-  const digits = value?.replace(/[\s()+.-]/g, "");
-  if (digits && /^1?\d{10}$/.test(digits)) return "+1" + digits.slice(-10);
-  return null;
-}
 
 // Allow only a single unambiguous diversion from the realtor's own line.
 // Carrier headers with unknown formats stay closed until verified.
