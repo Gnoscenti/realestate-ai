@@ -1,49 +1,43 @@
-# Premium missed-call assistant architecture
+# Missed-call Voice Assistant | controlled solo beta
 
-## Chosen provider boundary
+## Offer and access
 
-- **Retell** runs the disclosed voice agent, transcription, and structured post-call analysis.
-- **Twilio** owns the inbound local number and routes it to Retell over Elastic SIP.
-- Provider API keys remain server-only environment variables. Database rows store provider resource IDs, never credentials.
-- Number purchasing is not allowed until a verified recurring entitlement is active.
+$23 USD per month buys 200 inbound AI minutes for one realtor's personal workspace. There are no overage charges. A new call needs remaining capacity. The beta uses a dedicated number and a separately provisioned Retell assistant per realtor. The authenticated owner manages the number, billing and call history. Brokerage seats and shared numbers are outside this rollout.
 
-This foundation contains no outbound provider calls and cannot purchase a number. An unconfigured deployment must remain visibly unconfigured; it must never return a mock success.
+Checkout requires an explicitly invited user, a matching licensed monthly Stripe price, a processed same-mode paid-invoice receipt for that price, and configured telephony, webhook, cron and alert settings. Webhook verification, deduplication and existing subscriber management operate independently of new enrollment. Changing an invite list does not cancel subscriptions. Returning from Stripe does not authorize a number purchase.
 
-## Tenant and authorization model
+## Provisioning, routing and usage
 
-Every server request derives the Better Auth user through `authMiddleware`. The server creates one personal workspace lazily and verifies `workspace_memberships` before reading or writing tenant records. Browser-supplied user IDs are never accepted.
+1. The owner saves the profile business line, selects a three-digit US area code and explicitly confirms the dedicated number. Provisioning requires a verified entitlement. Jobs checkpoint provider identifiers and fence mutations by workspace. An ambiguous purchase requires inventory review before another purchase.
+2. Twilio receives the conditional forward on its dedicated number and sends the call to Retell over a dedicated Elastic SIP trunk. Retell's signed pre-answer webhook selects the assistant and published version. No static fallback agent is permitted. The app checks the signed destination and the Diversion header for a supported conditional reason and a match to the realtor's original business line. Direct and unconditional calls are declined. A carrier that strips this evidence cannot join this beta.
+3. The pre-answer transaction reserves capacity against remaining seconds, including outstanding reservations. Duplicate provider IDs cannot consume another reservation. Completed call seconds go to the usage ledger. A final call can finish within the provider's minimum duration. New calls stop when capacity is exhausted. The sole Stripe line item remains the flat subscription.
+4. Provisioning success means the number is assigned. The console separately verifies a recent consented test call and a declined test on the current forwarding configuration before displaying field readiness. After changing the carrier or device, save the checklist before placing both test calls again. Also repeat the tests after changing the business line, dedicated number or prompt.
 
-The schema supports team workspaces later, while the beta UI can remain single-agent.
+## Consent, capabilities and recordings
 
-## Provisioning state machine
+The first spoken message discloses AI, recording and transcription, and asks for consent. After an affirmative reply the assistant may collect contact details, a message and appointment requests for human review. Declined or ambiguous consent ends the conversation. The agent has no booking, transfer, texting, outbound calling or CRM-writing tools.
 
-1. A verified Stripe webhook marks the `voice_receptionist` entitlement active.
-2. The server creates one `voice_provisioning_jobs` row using a stable idempotency key.
-3. Twilio reserves a local number.
-4. Retell creates or updates the agent from an immutable prompt version.
-5. Twilio SIP routing and Retell inbound routing are attached.
-6. The number is marked active only after a real test call succeeds.
+The app filters content before durable event storage, redacts nonconsenting call records and queues provider deletion. The console and authenticated media endpoint check the personal owner, consent and deadlines. Playback proxies an allowlisted HTTPS origin; the browser never receives a provider bearer URL. The app's playback window is up to eight minutes measured from webhook receipt, and the provider URL is requested with a ten-minute lifetime. Consented transcript and caller details have a 90-day retention window; the redacted webhook audit has a 30-day window. The worker retries deletion. Deletion timing and provider capture before a caller's answer need live verification, including the provider's temporary processing during post-call analysis.
 
-Retries resume the same job. Partial failure releases any uncommitted phone number and records the provider error without exposing secrets.
+## Beta operator runbook
 
-## Consent and realtor guardrails
+The **beta on-call operator** owns incident response. Before accepting money, record the named primary and backup, their monitored destination, the date of an acknowledged drill and the release revision in private operations records. The repository contains no verified recipient. The incident payload omits caller names, phone numbers, recordings, transcript text and raw provider errors.
 
-The first spoken turn identifies the system as AI and requests affirmative consent before recording or transcription. Declining consent routes to an unrecorded fallback or human callback request.
+| Signal | Where it goes | Recovery |
+| --- | --- | --- |
+| Provisioning failure or dead letter | Deployment log and HTTPS relay in `VOICE_OPS_ALERT_WEBHOOK_URL` | Inspect the workspace job and provider inventory. Match the purchased Twilio SID and Retell agent/version. Resolve ambiguous mutations before using the reviewed retry action. |
+| Stripe or Retell webhook failures | HTTPS relay and deployment logs. Signature rejections write a separate redacted log marker. | Check delivery history, canonical URL, correct signing key and recent timestamps. Re-deliver the original event and confirm a single ledger/entitlement effect. Keep the invite list closed if billing is uncertain. |
+| Usage-limit pause | Operator relay and workspace policy state | Reconcile completed seconds and open admissions against provider CDRs. Never clear a reservation until the call's outcome is known. Resume on a verified renewal. |
+| Failed call, missing terminal callback, processing or deletion failure | Operator relay. The five-minute maintenance endpoint returns 503 for degraded processing. | Compare the workspace admission and call IDs privately against Retell and Twilio. Retry durable work. Escalate unresolved privacy deletes. Disable conditional forwarding until the original line answers correctly. |
+| Twilio fails before Retell receives a call, or the app worker never runs | Independent Twilio SIP/Debugger alert and an external missed-cron or deployment-log alert | Configure these with the on-call recipient. Exercise delivery and rollback before enrollment. The application cannot observe a call that never reached it. |
 
-The assistant may collect a caller's name, callback details, intent, appointment request, urgency, and broker-approved factual information. It may not negotiate, provide valuations, interpret contracts or disclosures, offer legal/financial advice, steer by protected characteristics, or pretend to be human.
+The relay receives an HTTPS JSON POST containing `service`, `environment`, `kind`, `operation`, a hashed workspace identifier when known, and `occurredAt`. Treat the URL as a secret. Route alerts to the on-call channel, group repeats by environment/workspace/kind/operation, and acknowledge the first occurrence. A 2xx means the relay accepted the request. Operators must verify a human received it. Alert independently on `[voice-ops-delivery-failed]`, repeated `[voice-webhook-rejected]`, and missed five-minute invocations. Suppress internal test traffic in the production destination. Do not use customer notifications as the on-call channel.
 
-## Webhook processing
+### Release and rollback
 
-The Retell endpoint will verify the raw `X-Retell-Signature`, reject stale timestamps, and insert a unique provider event before returning a fast 2xx. Duplicate deliveries are acknowledged without repeating side effects. Post-call work then upserts the call, copies approved audio to private storage, records structured fields, applies retention dates, and creates a redacted notification.
+1. Apply the versioned SQL migrations with the existing runner and deploy behind closed enrollment. Keep preview/test credentials separate. Set the documented server-only Twilio API key pair and account SID, trunk SID or domain, Retell API key, webhook verification key, voice ID, canonical webhook origin, cron secret, and trusted recording origin. Verify the dedicated trunk's origination URI, recording and transfer settings. Inspect existing numbers for legacy static fallback bindings and explicitly rebind them before testing.
+2. In an isolated Stripe sandbox, validate checkout, signed invoice delivery, duplicate delivery, cancellation and renewal against the real endpoint. Match event, customer, subscription, price, workspace and usage period. Establish the production receipt only through the signed production handler on the deployed invite-gated code. Keep public signup off. Use a privately arranged operator account for the first verification. If the live product was archived, keep it archived while older, ungated deployments can accept checkout. Explicitly review their reachability before reactivating the same product at the same price.
+3. On the realtor's handset, configure carrier-supported **busy/no-answer** forwarding to the assigned number and retain the carrier's rollback procedure. From a second phone, answer one call normally. Call the original business line again, allow it to forward, hear the disclosure, consent and leave a fictitious callback request. Repeat and decline. Confirm the second call retains no caller content, a direct call to the AI number is declined, the secure playback link expires, and another signed-in realtor cannot view either call. Complete **Verify forwarded test call** in the console within 30 minutes. Record the deploy revision, provider receipts, timestamps, resulting console status, and alert drill privately.
+4. Once the operator signs off on those results, invite one solo realtor, watch the first calls and reconcile carrier CDRs with app call logs. Expand only after reviewing that pilot. To stop enrollment, clear the invite list; to stop an affected line, disable conditional forwarding and verify the original answering route. Effective cancellation pauses/unbinds the AI route. The current policy retains the dedicated number for recovery and may continue to incur a provider rental. Permanent release requires the owner's request, verified detachment, a matching workspace/SID, removal of the imported Retell number and confirmation of Twilio release. Reconcile local inventory before reuse.
 
-Provider recording URLs are temporary transport references—not permanent public media links.
-
-## Notifications and privacy
-
-Lock-screen notifications contain only a generic completion/urgency message. Transcript, recording, caller identity, and property details require an authenticated in-app view. Push endpoints and keys must be encrypted before storage.
-
-Initial retention target: 30 days for consented audio and 90 days for transcripts, with export and deletion controls. Final disclosure and retention language require broker/counsel approval before live activation.
-
-## Listings and comparable sales
-
-Agent inventory and verified sold comps are separate tables. Agent websites can provide attributable active inventory, but cannot become verified Closed/Sold evidence. A strict MLS-export CSV importer is the first honest sold-comp source; live RESO Closed/Sold queries require the owner's approved board, dataset, credentials, and permitted retention/display terms.
+Provider references: [Stripe webhooks](https://docs.stripe.com/webhooks), [Retell signed callbacks](https://docs.retellai.com/features/secure-webhook), [Retell inbound admission](https://docs.retellai.com/features/inbound-call-webhook), [Twilio/Retell SIP routing](https://docs.retellai.com/deploy/twilio), [Retell data handling](https://docs.retellai.com/accounts/privacy-disable).

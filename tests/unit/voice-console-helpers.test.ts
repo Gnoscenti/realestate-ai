@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { provisionVoiceInputSchema } from "../../src/lib/voice/types";
 import {
   FORWARDING_GUIDES,
   formatVoicePhone,
@@ -20,6 +21,14 @@ const blankChecklist = {
 };
 
 describe("voice console policy helpers", () => {
+  it("requires explicit provisioning confirmation and a valid area-code format", () => {
+    const order = { workspaceId: "personal:agent", areaCode: "619", idempotencyKey: "test-order-1" };
+    expect(provisionVoiceInputSchema.safeParse(order).success).toBe(false);
+    expect(provisionVoiceInputSchema.safeParse({ ...order, confirmation: "PROVISION_NUMBER" }).success).toBe(true);
+    for (const areaCode of ["", "100", "911"]) {
+      expect(provisionVoiceInputSchema.safeParse({ ...order, areaCode, confirmation: "PROVISION_NUMBER" }).success).toBe(false);
+    }
+  });
   it("does not treat a partial field checklist as ready", () => {
     expect(isVoiceChecklistComplete(blankChecklist)).toBe(false);
     expect(
@@ -47,9 +56,10 @@ describe("voice console policy helpers", () => {
 
   it("formats US numbers and rejects unsafe recording schemes", () => {
     expect(formatVoicePhone("+15035550199")).toBe("(503) 555-0199");
-    expect(safeRecordingUrl("https://media.example/call.mp3?sig=1")).toContain(
-      "https://media.example/",
-    );
+    const playback = "/api/voice/calls?workspaceId=personal%3Aalice&recording=call_test";
+    expect(safeRecordingUrl(playback)).toBe(playback);
+    expect(safeRecordingUrl("https://media.example/call.mp3?sig=1")).toBeNull();
+    expect(safeRecordingUrl("//media.example/api/voice/calls?recording=x")).toBeNull();
     expect(safeRecordingUrl("http://media.example/call.mp3")).toBeNull();
     expect(safeRecordingUrl("javascript:alert(1)")).toBeNull();
   });
@@ -60,7 +70,7 @@ describe("voice console policy helpers", () => {
       "utf8",
     );
     expect(source).toContain('call.consentState === "accepted"');
-    expect(source).toContain("expire in roughly 10");
+    expect(source).toContain("unexpired");
     expect(source).toContain("No push alert is claimed");
     expect(source).toContain("never calls out, sends SMS, transfers calls");
     expect(source).not.toContain('href={`tel:');

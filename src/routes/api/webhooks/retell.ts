@@ -1,4 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { reportVoiceOperationalEvent } from "@/lib/voice/monitoring.server";
+import { admitForwardedCall } from "@/lib/voice/admission.server";
 import { getRetellWebhookApiKey } from "@/lib/voice/config.server";
 import { verifyRetellWebhook } from "@/lib/voice/retell.server";
 import {
@@ -44,6 +46,11 @@ export async function receiveRetellWebhook(request: Request): Promise<Response> 
   }
   try {
     const apiKey = getRetellWebhookApiKey();
+    if (new URL(request.url).searchParams.get("admission") === "1") {
+      return Response.json(await admitForwardedCall(
+        rawBody, request.headers.get("x-retell-signature"), apiKey,
+      ), { headers: { "Cache-Control": "no-store" } });
+    }
     const accepted = await acceptRetellWebhook(
       rawBody,
       request.headers.get("x-retell-signature"),
@@ -62,9 +69,11 @@ export async function receiveRetellWebhook(request: Request): Promise<Response> 
   } catch (error) {
     const message = error instanceof Error ? error.message : "Invalid webhook";
     if (message.startsWith("Voice service is not configured")) {
+      await reportVoiceOperationalEvent("webhook_failure", { operation: "retell_configuration" });
       return new Response("Voice webhook is not configured", { status: 503 });
     }
     if (message.includes("signature")) {
+      console.warn("[voice-webhook-rejected]", { provider: "retell", reason: "signature" });
       return new Response("Unauthorized", { status: 401 });
     }
     if (message.startsWith("Invalid Retell")) {
@@ -72,6 +81,7 @@ export async function receiveRetellWebhook(request: Request): Promise<Response> 
     }
     // A non-2xx response asks Retell to retry after a transient persistence
     // failure, without reflecting database/provider details to the caller.
+    await reportVoiceOperationalEvent("webhook_failure", { operation: "retell_delivery" });
     return new Response("Webhook temporarily unavailable", { status: 500 });
   }
 }

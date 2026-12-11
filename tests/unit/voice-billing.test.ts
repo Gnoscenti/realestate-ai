@@ -5,6 +5,8 @@ import {
   applyResolvedVoiceBillingEvent,
   assertVoicePrice,
   createVoiceCheckoutForBinding,
+  createVoiceCheckoutSession,
+  createVoicePortalSession,
   drainPendingVoiceStripePolicies,
   getVoiceBillingAvailability,
   processVoiceStripeEvent,
@@ -22,7 +24,7 @@ import { ensurePersonalWorkspace } from "../../src/lib/workspaces/repository.ser
 const config: VoiceStripeConfig = {
   secretKey: "sk_test_voice",
   webhookSecret: "whsec_voice",
-  priceId: "price_voice_monthly_79",
+  priceId: "price_voice_monthly_23",
   expectedLivemode: false,
 };
 
@@ -34,6 +36,7 @@ const price: StripePriceLike = {
   type: "recurring",
   unit_amount: 2_300,
   billing_scheme: "per_unit",
+  product: { active: true, livemode: false },
   recurring: {
     interval: "month",
     interval_count: 1,
@@ -65,6 +68,7 @@ function fakeStripe(overrides: Partial<StripeClientLike> = {}): StripeClientLike
       }),
     },
     invoices: {
+      listLineItems: vi.fn(),
       retrieve: vi.fn(async () => {
         throw new Error("invoice mock not configured");
       }),
@@ -162,13 +166,192 @@ describe("Voice Assistant Stripe billing", () => {
     expect(() =>
       assertVoicePrice({ ...price, unit_amount: 2_299 }, config.priceId, false),
     ).toThrow(/\$23 USD monthly plan/);
-    // The retired $79 plan must no longer be accepted.
     expect(() =>
-      assertVoicePrice({ ...price, unit_amount: 7_900 }, config.priceId, false),
+      assertVoicePrice({ ...price, unit_amount: 2_301 }, config.priceId, false),
     ).toThrow(/\$23 USD monthly plan/);
     expect(() =>
       assertVoicePrice({ ...price, livemode: true }, config.priceId, false),
     ).toThrow(/\$23 USD monthly plan/);
+    for (const usageType of ["metered", undefined]) {
+      expect(() => assertVoicePrice({
+        ...price,
+        recurring: { interval: "month", interval_count: 1, usage_type: usageType },
+      }, config.priceId, false)).toThrow(/\$23 USD monthly plan/);
+    }
+  });
+
+  it("opens checkout only for an invited solo owner after a matching paid-invoice receipt", async () => {
+    const sql = await getSql();
+    const userId = `beta-invited-${randomUUID()}`;
+    const operatorId = `beta-validation-${randomUUID()}`;
+    const otherId = `beta-other-${randomUUID()}`;
+    const workspace = await ensurePersonalWorkspace(userId, sql);
+    const operator = await ensurePersonalWorkspace(operatorId, sql);
+    const other = await ensurePersonalWorkspace(otherId, sql);
+    const signedEvent = event("invoice.paid", { id: "in_beta_validation" });
+    const current = subscription({
+      product: "voice_assistant",
+      workspace_id: operator.id,
+      user_id: operatorId,
+    });
+    current.id = `sub_${randomUUID().replaceAll("-", "")}`;
+    current.customer = `cus_${randomUUID().replaceAll("-", "")}`;
+    const paidInvoice = {
+      id: "in_beta_validation",
+      status: "paid",
+      livemode: false,
+      customer: current.customer,
+      parent: {
+        type: "subscription_details",
+        subscription_details: { subscription: current.id, metadata: current.metadata },
+      },
+      lines: { has_more: false, data: [{
+        id: "il_voice", pricing: { price_details: { price: config.priceId } }, amount: 0,
+      }] },
+    };
+    const listLineItems = vi.fn(async function* () {
+      yield* paidInvoice.lines.data;
+    });
+    const stripe = fakeStripe({
+      invoices: { retrieve: vi.fn(async () => paidInvoice), listLineItems },
+      subscriptions: { retrieve: vi.fn(async () => current) },
+    });
+    const checkout = (id: string, ownerId: string, billingConfig = config) =>
+      createVoiceCheckoutSession({
+        userId: id,
+        workspaceId: ownerId,
+        successUrl: "https://app.example/voice",
+        cancelUrl: "https://app.example/voice",
+      }, { config: billingConfig, stripe, sql });
+    vi.stubEnv("VOICE_BETA_INVITED_USER_IDS", userId);
+    vi.stubEnv("VOICE_BETA_VERIFIED_STRIPE_EVENT_ID", signedEvent.id);
+    vi.stubEnv("VERCEL_ENV", "preview");
+    vi.stubEnv("STRIPE_SECRET_KEY", config.secretKey);
+    vi.stubEnv("STRIPE_VOICE_PRICE_ID", config.priceId);
+    vi.stubEnv("STRIPE_WEBHOOK_SECRET", config.webhookSecret);
+    for (const key of [
+      "CRON_SECRET", "TWILIO_ACCOUNT_SID", "TWILIO_API_KEY_SID",
+      "TWILIO_API_KEY_SECRET", "TWILIO_SIP_TRUNK_SID", "RETELL_API_KEY",
+      "RETELL_VOICE_ID", "RETELL_WEBHOOK_API_KEY",
+    ]) {
+      vi.stubEnv(key, "unit-test");
+    }
+    vi.stubEnv("VOICE_WEBHOOK_BASE_URL", "https://app.example");
+    vi.stubEnv("VOICE_RECORDING_ORIGIN", "https://media.example/");
+    vi.stubEnv("VOICE_OPS_ALERT_WEBHOOK_URL", "https://alerts.example/voice");
+    try {
+      await expect(checkout(userId, workspace.id)).rejects.toThrow(/enrollment is closed/);
+      expect(stripe.checkout.sessions.create).not.toHaveBeenCalled();
+      await processVoiceStripeEvent(signedEvent, "verified-invoice-body", {
+        config, stripe, sql,
+      });
+      await expect(checkout(otherId, other.id)).rejects.toThrow(/enrollment is closed/);
+      await expect(checkout(userId, other.id)).rejects.toThrow();
+      await expect(checkout(userId, workspace.id, { ...config, expectedLivemode: true }))
+        .rejects.toThrow(/enrollment is closed/);
+      await expect(checkout(userId, workspace.id, { ...config, priceId: "price_other" }))
+        .rejects.toThrow(/enrollment is closed/);
+      vi.stubEnv("VERCEL_ENV", "production");
+      await expect(checkout(userId, workspace.id)).rejects.toThrow(/enrollment is closed/);
+      vi.stubEnv("VERCEL_ENV", "preview");
+      vi.stubEnv("VOICE_OPS_ALERT_WEBHOOK_URL", "");
+      await expect(checkout(userId, workspace.id)).rejects.toThrow(/enrollment is closed/);
+      vi.stubEnv("VOICE_OPS_ALERT_WEBHOOK_URL", "https://alerts.example/voice");
+      vi.stubEnv("RETELL_WEBHOOK_API_KEY", "");
+      await expect(checkout(userId, workspace.id)).rejects.toThrow(/enrollment is closed/);
+      vi.stubEnv("RETELL_WEBHOOK_API_KEY", "unit-test");
+      vi.stubEnv("RETELL_VOICE_ID", "");
+      await expect(checkout(userId, workspace.id)).rejects.toThrow(/enrollment is closed/);
+      vi.stubEnv("RETELL_VOICE_ID", "unit-test");
+      for (const origin of ["", "invalid", "http://media.example", "https://user@media.example", "https://media.example/path"]) {
+        vi.stubEnv("VOICE_RECORDING_ORIGIN", origin);
+        expect((await getVoiceBillingAvailability(userId, workspace.id, sql, stripe)).checkoutAvailable).toBe(false);
+        await expect(checkout(userId, workspace.id)).rejects.toThrow(/enrollment is closed/);
+      }
+      vi.stubEnv("VOICE_RECORDING_ORIGIN", "https://media.example/");
+      const invoiceLookup = vi.spyOn(stripe.invoices, "retrieve");
+      const otherPrice = { id: "il_other", pricing: { price_details: { price: "price_previous" } }, amount: 2_300 };
+      for (const invoice of [
+        { ...paidInvoice, status: "open" },
+        { ...paidInvoice, customer: "cus_other" },
+        { ...paidInvoice, parent: { type: "subscription_details",
+          subscription_details: { subscription: "sub_other", metadata: current.metadata } } },
+        { ...paidInvoice, parent: { type: "subscription_details", subscription_details: {
+          subscription: current.id, metadata: { ...current.metadata, workspace_id: other.id },
+        } } },
+        { ...paidInvoice, lines: { has_more: false, data: [otherPrice] } },
+      ]) {
+        invoiceLookup.mockResolvedValue(invoice);
+        expect((await getVoiceBillingAvailability(userId, workspace.id, sql, stripe)).checkoutAvailable).toBe(false);
+        await expect(checkout(userId, workspace.id)).rejects.toThrow(/enrollment is closed/);
+      }
+      // Credits or discounts can cover the plan in full. The finalized paid invoice
+      // still proves the configured price, including on a later Stripe page.
+      invoiceLookup.mockResolvedValue({ ...paidInvoice, lines: { has_more: true, data: [otherPrice] } });
+      expect((await getVoiceBillingAvailability(userId, workspace.id, sql, stripe)).checkoutAvailable).toBe(true);
+      expect(listLineItems).toHaveBeenCalledWith(paidInvoice.id, { starting_after: otherPrice.id, limit: 100 });
+      listLineItems.mockClear();
+      invoiceLookup.mockResolvedValue({ ...paidInvoice, lines: { ...paidInvoice.lines, has_more: true } });
+      expect((await getVoiceBillingAvailability(userId, workspace.id, sql, stripe)).checkoutAvailable).toBe(true);
+      expect(listLineItems).not.toHaveBeenCalled();
+      invoiceLookup.mockResolvedValue(paidInvoice);
+      const offer = vi.spyOn(stripe.prices, "retrieve");
+      for (const product of [{ active: false, livemode: false }, { active: true, livemode: true },
+        { deleted: true }, "prod_unexpanded"]) {
+        offer.mockResolvedValue({ ...price, product });
+        const availability = await getVoiceBillingAvailability(userId, workspace.id, sql, stripe);
+        expect(availability.checkoutAvailable).toBe(false);
+        await expect(checkout(userId, workspace.id)).rejects.toThrow(/enrollment is closed/);
+        expect(stripe.checkout.sessions.create).not.toHaveBeenCalled();
+      }
+      // An archived catalog item still accepts signed lifecycle deliveries.
+      offer.mockResolvedValue({ ...price, active: false, product: { active: false, livemode: false } });
+      const cancellation = event("customer.subscription.deleted", { id: current.id });
+      const resolved = await resolveVoiceBillingEvent(cancellation, "a".repeat(64), config, stripe);
+      expect(resolved).toMatchObject({ kind: "apply", update: { status: "canceled" } });
+      offer.mockResolvedValue(price);
+      await sql.query("insert into workspace_memberships (workspace_id, user_id, role) values ($1,$2,'member')",
+        [workspace.id, otherId]);
+      expect((await getVoiceBillingAvailability(userId, workspace.id, sql, stripe)).checkoutAvailable).toBe(false);
+      await expect(checkout(userId, workspace.id)).rejects.toThrow(/enrollment is closed/);
+      expect(stripe.checkout.sessions.create).not.toHaveBeenCalled();
+      await sql.query("delete from workspace_memberships where workspace_id = $1 and user_id = $2",
+        [workspace.id, otherId]);
+      expect((await getVoiceBillingAvailability(userId, workspace.id, sql, stripe)).checkoutAvailable).toBe(true);
+      await expect(checkout(userId, workspace.id)).resolves.toHaveProperty("sessionId");
+      expect(offer).toHaveBeenLastCalledWith(config.priceId, { expand: ["product"] });
+      expect(stripe.checkout.sessions.create).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("keeps billing management owner-only and refuses an ambiguous legacy customer binding", async () => {
+    const sql = await getSql();
+    const ownerId = `voice-portal-${randomUUID()}`;
+    const otherId = `voice-other-${randomUUID()}`;
+    const owner = await ensurePersonalWorkspace(ownerId, sql);
+    const other = await ensurePersonalWorkspace(otherId, sql);
+    const customerId = `cus_${randomUUID().replaceAll("-", "")}`;
+    const bind = (workspaceId: string) => sql.query(
+      `insert into workspace_entitlements (
+         workspace_id, product, status, stripe_customer_id, billing_verified_at
+       ) values ($1,'voice_assistant','canceled',$2,now())`,
+      [workspaceId, customerId],
+    );
+    const stripe = fakeStripe();
+    const portal = (userId: string, workspaceId: string) =>
+      createVoicePortalSession({ userId, workspaceId, returnUrl: "https://app.example/voice" },
+        { config, stripe, sql });
+    await bind(owner.id);
+    await sql.query("insert into workspace_memberships (workspace_id, user_id, role) values ($1,$2,'admin')",
+      [owner.id, otherId]);
+    await expect(portal(ownerId, owner.id)).resolves.toHaveProperty("url");
+    await expect(portal(otherId, owner.id)).rejects.toThrow(/Workspace not found/);
+    await bind(other.id);
+    await expect(portal(ownerId, owner.id)).rejects.toThrow(/No verified/);
+    await expect(portal(otherId, other.id)).rejects.toThrow(/No verified/);
+    expect(stripe.billingPortal.sessions.create).toHaveBeenCalledTimes(1);
   });
 
   it("uses one server-owned checkout key per trusted billing generation", async () => {
@@ -227,6 +410,7 @@ describe("Voice Assistant Stripe billing", () => {
     const stripe = fakeStripe({
       subscriptions: { retrieve: vi.fn(async () => current) },
       invoices: {
+        listLineItems: vi.fn(),
         retrieve: vi.fn(async () => ({
           id: "in_voice",
           paid: true,

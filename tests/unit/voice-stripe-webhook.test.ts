@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import Stripe from "stripe";
 import { describe, expect, it, vi } from "vitest";
 import type {
   StripeClientLike,
@@ -10,7 +11,7 @@ import { receiveStripeWebhook } from "../../src/routes/api/webhooks/stripe";
 const config: VoiceStripeConfig = {
   secretKey: "sk_test_voice",
   webhookSecret: "whsec_voice",
-  priceId: "price_voice_monthly_79",
+  priceId: "price_voice_monthly_23",
   expectedLivemode: false,
 };
 
@@ -23,6 +24,31 @@ function stripeWithVerifier(
 }
 
 describe("Stripe voice webhook HTTP boundary", () => {
+  it("accepts a current Stripe SDK signature and rejects an altered body", async () => {
+    const sdk = new Stripe(config.secretKey);
+    const raw = JSON.stringify({
+      id: `evt_${randomUUID().replaceAll("-", "")}`,
+      type: "checkout.session.completed",
+      created: Math.floor(Date.now() / 1000),
+      livemode: false,
+      data: { object: { id: "cs_test_signature" } },
+    });
+    const signature = sdk.webhooks.generateTestHeaderString({
+      payload: raw,
+      secret: config.webhookSecret,
+    });
+    const receive = (body: string) => receiveStripeWebhook(
+      new Request("https://app.example/api/webhooks/stripe", {
+        method: "POST",
+        headers: { "stripe-signature": signature },
+        body,
+      }),
+      { config, stripe: sdk as unknown as StripeClientLike },
+    );
+    expect((await receive(raw)).status).toBe(204);
+    expect((await receive(raw + " ")).status).toBe(400);
+  });
+
   it("verifies the exact raw body before acknowledging and deduplicates replay", async () => {
     const raw = '{"id":"payload","nested":{"spacing":true}}\n';
     const stripeEvent: StripeEventLike = {

@@ -1,5 +1,5 @@
 import { getSql, type Sql } from "@/lib/db";
-import { requireWorkspaceAccess } from "@/lib/workspaces/repository.server";
+import { requireSoloVoiceWorkspace } from "./repository.server";
 import {
   getVoiceAllowanceStatus,
   type VoiceAllowanceStatus,
@@ -27,12 +27,7 @@ export async function requireActiveVoiceEntitlement(
   sqlOverride?: Sql,
 ): Promise<VoiceAllowanceStatus> {
   const sql = sqlOverride ?? (await getSql());
-  const workspace = await requireWorkspaceAccess(
-    userId,
-    workspaceId,
-    ["owner", "admin"],
-    sql,
-  );
+  const workspace = await requireSoloVoiceWorkspace(userId, workspaceId, sql);
   const allowance = await getVoiceAllowanceStatus(workspace.id, sql);
   if (allowance.state !== "active") {
     throw new VoiceEntitlementError(allowance.reason ?? undefined);

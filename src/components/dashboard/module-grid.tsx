@@ -29,7 +29,7 @@ const modules = [
     to: "/voice",
     title: "Voice Assistant",
     description:
-      "An AI receptionist that answers the calls you miss, tells callers it is AI, and logs each message.",
+      "Invited beta for solo agents. Forward missed calls to a disclosed AI receptionist and review messages from callers who consent.",
     icon: PhoneCall,
     features: ["Inbound only", "Call intake", "Consent"],
   },

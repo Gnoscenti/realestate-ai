@@ -67,6 +67,14 @@ export const voiceSetupChecklistSchema = z.object({
 
 export type VoiceSetupChecklist = z.output<typeof voiceSetupChecklistSchema>;
 
+export function northAmericanPhone(value: string | null | undefined): string | null {
+  const digits = value?.replace(/[\s()+.-]/g, "");
+  if (digits && /^1?\d{10}$/.test(digits)) return "+1" + digits.slice(-10);
+  return null;
+}
+
+export const voiceAreaCodePattern = /^(?![2-9]11)[2-9]\d{2}$/;
+
 export const provisionVoiceInputSchema = z.object({
   workspaceId: z.string().trim().min(1).max(240),
   idempotencyKey: z
@@ -78,7 +86,7 @@ export const provisionVoiceInputSchema = z.object({
   // The current Twilio adapter searches inventory by area code. Require a
   // deliberate preference rather than accepting a blank value that fails only
   // after billing authorization and provider work have begun.
-  areaCode: z.string().regex(/^\d{3}$/),
+  areaCode: z.string().regex(voiceAreaCodePattern, "Enter a valid three-digit US area code."),
   confirmation: z.literal("PROVISION_NUMBER"),
 });
 

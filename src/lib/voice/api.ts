@@ -71,6 +71,18 @@ export const provisionMyVoiceAssistant = createServerFn({ method: "POST" })
     return provisionVoiceAssistant(context.userId, data);
   });
 
+export const verifyMyForwardedTestCall = createServerFn({ method: "POST" })
+  .middleware([authMiddleware])
+  .validator(z.object({
+    workspaceId: z.string().trim().min(1).max(240),
+    testCaller: z.string().trim().min(10).max(30),
+  }))
+  .handler(async ({ context, data }) => {
+    const { verifyForwardedTestCall } = await import("./forwarding.server");
+    await verifyForwardedTestCall(context.userId, data.workspaceId, data.testCaller);
+    return { verified: true };
+  });
+
 export const progressMyVoiceProvisioning = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .validator(
