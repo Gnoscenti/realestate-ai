@@ -620,7 +620,8 @@ async function advanceJobOneStep(
 ): Promise<"advanced" | "blocked"> {
   await requireSoloVoiceWorkspace(job.requested_by_user_id, job.workspace_id, sql);
   // A previously attempted purchase still needs its inventory result recorded.
-  const recoveringPurchase = job.step === "reserve_number" && job.number_purchase_attempted_at;
+  const recoveringPurchase = job.step === "reserve_number" &&
+    job.number_purchase_attempted_at !== null && job.twilio_phone_number_sid === null;
   if (job.operation === "provision_number" && !recoveringPurchase &&
       !(await hasSoleVoiceOwner(job.workspace_id, sql))) {
     await blockJobForPolicy(job, "setup_required", "VOICE_SOLE_MEMBERSHIP_REQUIRED", sql, lease,
@@ -628,18 +629,19 @@ async function advanceJobOneStep(
     return "blocked";
   }
   const allowance = await getVoiceAllowanceStatus(job.workspace_id, sql);
-  if (allowance.state !== "active") {
+  if (allowance.state === "active") {
+    await fencedQuery(lease, sql,
+      `update voice_assistants
+          set status = case when status = 'active' then status else 'provisioning' end,
+              provisioning_job_id = $1, blocked_reason = null, paused_at = null,
+              updated_at = now()
+        where id = $2 and workspace_id = $3`,
+      [job.id, job.assistant_id, job.workspace_id],
+    );
+  } else if (!recoveringPurchase) {
     await pauseJobForPolicy(job, allowance, providers, sql, lease);
     return "blocked";
   }
-  await fencedQuery(lease, sql,
-    `update voice_assistants
-        set status = case when status = 'active' then status else 'provisioning' end,
-            provisioning_job_id = $1, blocked_reason = null, paused_at = null,
-            updated_at = now()
-      where id = $2 and workspace_id = $3`,
-    [job.id, job.assistant_id, job.workspace_id],
-  );
 
   const runtimeInput = {
     workspaceId: job.workspace_id,
@@ -898,13 +900,6 @@ async function advanceJobOneStep(
           return "blocked";
         }
       }
-      const recheck = await getVoiceAllowanceStatus(job.workspace_id, sql);
-      if (recheck.state !== "active") {
-        await blockJobForPolicy(job,
-          recheck.state === "setup_required" ? "setup_required" : "blocked",
-          recheck.reason ?? "VOICE_ENTITLEMENT_INACTIVE", sql, lease);
-        return "blocked";
-      }
       await lease.assertOwned();
       const reserved = await providers.telephony.reserveLocalNumber({
         country: "US",
@@ -912,6 +907,11 @@ async function advanceJobOneStep(
         idempotencyKey: job.provisioning_identity,
         reconcileOnly: Boolean(job.number_purchase_attempted_at),
         async setPurchaseAttempted(attempted) {
+          // Inventory reads can outlive billing changes. Check at the purchase boundary.
+          if (attempted && (recoveringPurchase ||
+              (await getVoiceAllowanceStatus(job.workspace_id, sql)).state !== "active")) {
+            throw new Error("A new number purchase is not permitted.");
+          }
           const marked = await fencedQuery<{ id: string }>(lease, sql,
             `update voice_provisioning_jobs
                 set number_purchase_attempted_at = case when $4 then now() else null end
@@ -925,17 +925,12 @@ async function advanceJobOneStep(
       await fencedQuery(lease, sql,
         `insert into voice_phone_numbers (
            id, workspace_id, assistant_id, e164, twilio_phone_number_sid, status
-         ) values ($1,$2,$3,$4,$5,'provisioning')
+         ) values ($1,$2,$3,$4,$5,$6)
          on conflict (twilio_phone_number_sid) do nothing`,
         [`voice_phone_${randomUUID()}`, job.workspace_id, job.assistant_id,
-          reserved.e164, reserved.phoneNumberSid],
+          reserved.e164, reserved.phoneNumberSid, recoveringPurchase ? "paused" : "provisioning"],
       );
       phone = await activeOrProvisioningPhone(job.workspace_id, job.assistant_id, sql);
-      const currentAllowance = await getVoiceAllowanceStatus(job.workspace_id, sql);
-      if (currentAllowance.state !== "active") {
-        await pauseJobForPolicy(job, currentAllowance, providers, sql, lease);
-        return "blocked";
-      }
     }
     if (!phone) throw new Error("Reserved Twilio number could not be reconciled");
     await fencedQuery(lease, sql,
@@ -945,6 +940,11 @@ async function advanceJobOneStep(
       [phone.twilio_phone_number_sid, job.id, job.workspace_id,
         job.worker_token],
     );
+    const currentAllowance = await getVoiceAllowanceStatus(job.workspace_id, sql);
+    if (currentAllowance.state !== "active") {
+      await pauseJobForPolicy(job, currentAllowance, providers, sql, lease);
+      return "blocked";
+    }
     await markJobPending(job, "configure_sip", sql, lease);
     return "advanced";
   }

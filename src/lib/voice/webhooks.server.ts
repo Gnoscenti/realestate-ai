@@ -8,6 +8,12 @@ import type {
 import { urgencySchema, type CallUrgency } from "./types";
 
 const MAX_PROCESS_ATTEMPTS = 8;
+const failedConnectionReasons = new Set([
+  "concurrency_limit_reached", "no_concurrency_fallback", "no_valid_payment",
+  "credit_exhausted", "budget_reached", "dial_busy", "dial_failed", "dial_no_answer",
+  "invalid_destination", "telephony_provider_permission_denied", "telephony_provider_unavailable",
+  "sip_routing_error", "marked_as_spam", "network_blocked", "registered_call_timeout",
+]);
 
 function asObject(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -289,6 +295,7 @@ function webhookCall(normalizedPayload: unknown) {
   const custom = asObject(analysis?.custom_analysis_data);
   const consentState = payloadConsent(normalizedPayload);
   const accepted = consentState === "accepted";
+  const disconnectionReason = stringValue(call.disconnection_reason) ?? "";
   const startedAt = timestamp(call.start_timestamp);
   const endedAt = timestamp(call.end_timestamp);
   let durationMs: number | null = null;
@@ -324,8 +331,8 @@ function webhookCall(normalizedPayload: unknown) {
     startedAt,
     endedAt,
     failed:
-      call.call_status === "error" ||
-      stringValue(call.disconnection_reason)?.startsWith("error_") === true,
+      call.call_status === "error" || call.call_status === "not_connected" ||
+      disconnectionReason.startsWith("error_") || failedConnectionReasons.has(disconnectionReason),
   };
 }
 
@@ -396,19 +403,16 @@ async function processEvent(
       where id = $2 and workspace_id is null`,
     [target.workspace_id, event.id],
   );
-  const status = call.failed
-    ? "failed"
-    : event.event_type === "call_analyzed"
-      ? "analyzed"
-      : event.event_type === "call_ended"
-        ? "ended"
-        : "started";
+  const failedTerminal = call.failed && event.event_type !== "call_started";
+  const status = event.event_type === "call_analyzed"
+    ? "analyzed"
+    : event.event_type === "call_ended" ? "ended" : "started";
   const persistedConsentState =
     event.event_type === "call_analyzed" && call.consentState === "unknown"
       ? "not_recorded"
       : call.consentState;
   const accepted = persistedConsentState === "accepted";
-  const rows = await sql.query<{ id: string }>(
+  const upsertCall = (db: Sql) => db.query<{ id: string }>(
     `insert into voice_calls (
        id, workspace_id, assistant_id, phone_number_id, retell_call_id,
        from_number, to_number, status, consent_state,
@@ -435,7 +439,7 @@ async function processEvent(
                           else voice_calls.from_number end,
        to_number = coalesce(excluded.to_number, voice_calls.to_number),
        status = case
-         when voice_calls.status = 'analyzed' then voice_calls.status
+         when voice_calls.status in ('failed','analyzed') then voice_calls.status
          when excluded.status = 'analyzed' then excluded.status
          when voice_calls.status = 'ended' and excluded.status = 'started'
            then voice_calls.status else excluded.status end,
@@ -520,17 +524,29 @@ async function processEvent(
       event.received_at,
     ],
   );
+  // The upsert's row lock serializes concurrent ended/analyzed callbacks.
+  let firstFailure = false;
+  const rows = failedTerminal ? await sql.transaction(async tx => {
+    const saved = await upsertCall(tx);
+    if (saved.length) {
+      const changed = await tx.query(
+        `update voice_calls set status = 'failed' where id = $1 and workspace_id = $2
+          and status <> 'failed' returning id`, [saved[0].id, target.workspace_id],
+      );
+      firstFailure = changed.length > 0;
+    }
+    return saved;
+  }) : await upsertCall(sql);
+  if (firstFailure) {
+    await reportVoiceOperationalEvent("call_processing_error", {
+      operation: "provider_reported_failed_call", workspaceId: target.workspace_id,
+    });
+  }
   const persistedCallId = rows[0]?.id;
   if (!persistedCallId) {
     throw new WebhookQuarantineError("PROVIDER_CALL_TENANT_CONFLICT", [
       target.workspace_id,
     ]);
-  }
-
-  if (call.failed && event.event_type === "call_ended") {
-    await reportVoiceOperationalEvent("call_processing_error", {
-      operation: "provider_reported_failed_call", workspaceId: target.workspace_id,
-    });
   }
 
   if (call.durationSeconds !== null && event.event_type !== "call_started") {

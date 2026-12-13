@@ -1,5 +1,7 @@
-import { randomUUID } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { createHmac, randomUUID } from "node:crypto";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { receiveRetellWebhook } from "../../src/routes/api/webhooks/retell";
+import { sweepVoiceRetention } from "../../src/lib/voice/maintenance.server";
 import { getSql } from "../../src/lib/db";
 import { verifyForwardedTestCall } from "../../src/lib/voice/forwarding.server";
 import {
@@ -32,6 +34,11 @@ const completeChecklist = voiceSetupChecklistSchema.parse({
 });
 
 describe("voice console persistence", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
   it("requires broker approval on public prompt saves", () => {
     expect(() =>
       approvedVoicePromptCustomizationSchema.parse({
@@ -42,6 +49,9 @@ describe("voice console persistence", () => {
   });
 
   it("keeps provider activation separate from verified field readiness", async () => {
+    const signingKey = randomUUID();
+    vi.stubEnv("RETELL_WEBHOOK_API_KEY", signingKey);
+    vi.stubEnv("VOICE_OPS_ALERT_WEBHOOK_URL", "");
     const userId = `voice-console-${randomUUID()}`;
     const workspace = await ensurePersonalWorkspace(userId);
     await saveAgentProfile(userId, workspace.id, {
@@ -90,17 +100,18 @@ describe("voice console persistence", () => {
         where id = $1`,
       [prompt.id],
     );
+    const agentId = `agent_${randomUUID()}`;
     await sql.query(
       `update voice_assistants
-          set status = 'active', provider_agent_id = 'agent_test', provider_agent_version = 1
+          set status = 'active', provider_agent_id = $2, provider_agent_version = 1
         where id = $1`,
-      [assistant.id],
+      [assistant.id, agentId],
     );
-    await sql.query(
+    const [phone] = await sql.query<{ e164: string }>(
       `insert into voice_phone_numbers (
          id, workspace_id, assistant_id, e164, twilio_phone_number_sid,
-         status, assigned_at
-       ) values ($1,$2,$3,$4,$5,'active',now())`,
+         status, assigned_at, retell_imported_at
+       ) values ($1,$2,$3,$4,$5,'active',now(),now()) returning e164`,
       [
         `phone_${randomUUID()}`,
         workspace.id,
@@ -124,44 +135,49 @@ describe("voice console persistence", () => {
     expect(checklistOnly.readyForMissedCalls).toBe(false);
 
     const caller = "+16195550102";
-    async function completedTest(consent: "accepted" | "declined", from: string | null) {
-      const retellId = `test-${randomUUID()}`;
-      await sql.query(
-        `insert into voice_calls (id, workspace_id, assistant_id, phone_number_id, retell_call_id,
-         from_number, to_number, status, consent_state, duration_seconds, started_at, ended_at)
-       select $2, workspace_id, assistant_id, id, $2, $3, e164, 'analyzed', $4, 30, now(), now()
-         from voice_phone_numbers where workspace_id = $1`,
-        [workspace.id, retellId, from, consent],
-      );
-      await sql.query(
-        `insert into voice_webhook_events (id, provider, workspace_id, event_key, provider_call_id,
-         event_type, signature_verified, processing_state, payload)
-       values ($1,'retell',$2,$1,$1,'call_analyzed',true,'completed','{}')`,
-        [retellId, workspace.id],
-      );
-      return retellId;
+    async function postSigned(payload: object, admission = false) {
+      const body = JSON.stringify(payload);
+      const timestamp = Date.now();
+      const digest = createHmac("sha256", signingKey).update(body + timestamp).digest("hex");
+      const url = "https://app.example/api/webhooks/retell" + (admission ? "?admission=1" : "");
+      return receiveRetellWebhook(new Request(url, {
+        method: "POST", body, headers: { "x-retell-signature": `v=${timestamp},d=${digest}` },
+      }));
     }
-    async function admit(retellId: string) {
-      await sql.query(
-        `insert into voice_call_admissions (provider_call_id, workspace_id, phone_id, provider_agent_id,
-         provider_agent_version, reserved_seconds, forwarding_profile_updated_at)
-       select $2, n.workspace_id, n.id, 'agent_test', 1, 60, ap.updated_at
-         from voice_phone_numbers n join agent_profiles ap on ap.workspace_id = n.workspace_id
-        where n.workspace_id = $1`,
-        [workspace.id, retellId],
-      );
+    async function forwardedCall(consent?: "accepted" | "declined") {
+      const call = { call_id: randomUUID(), to_number: phone.e164, from_number: caller };
+      const decision = await postSigned({
+        event: "call_inbound",
+        call_inbound: {
+          ...call,
+          custom_sip_headers: { diversion: "<sip:+16195550101@carrier.example>;reason=no-answer" },
+        },
+      }, true);
+      expect(await decision.json()).toMatchObject({
+        call_inbound: { override_agent_id: agentId, override_agent_version: 1 },
+      });
+      const ended = {
+        ...call, agent_id: agentId, call_type: "phone_call", direction: "inbound",
+        duration_ms: 30_000, end_timestamp: Date.now(),
+      };
+      expect((await postSigned({ event: "call_ended", call: ended })).status).toBe(204);
+      if (consent) {
+        const result = await postSigned({
+          event: "call_analyzed",
+          call: { ...ended, call_analysis: { custom_analysis_data: { recording_consent: consent } } },
+        });
+        expect(result.status).toBe(204);
+      }
+      return call.call_id;
     }
-    const acceptedId = await completedTest("accepted", caller);
-    const declinedId = await completedTest("declined", null);
-    // A signed completed call without evidence of carrier forwarding cannot pass.
-    await expect(verifyForwardedTestCall(userId, workspace.id, caller, sql)).rejects.toThrow(
-      "unverified",
-    );
-    await admit(acceptedId);
-    await expect(verifyForwardedTestCall(userId, workspace.id, caller, sql)).rejects.toThrow(
-      "unverified",
-    );
-    await admit(declinedId);
+    const verify = () => verifyForwardedTestCall(userId, workspace.id, caller, sql);
+    const deleteCall = vi.fn<(id: string) => Promise<void>>().mockResolvedValue(undefined);
+    await forwardedCall("accepted");
+    await expect(verify()).rejects.toThrow("unverified");
+    const declinedId = await forwardedCall("declined");
+    await expect(verify()).rejects.toThrow("unverified");
+    await sweepVoiceRetention(sql, { deleteCall });
+    expect(deleteCall).toHaveBeenCalledWith(declinedId);
     await expect(
       verifyForwardedTestCall("another-realtor", workspace.id, caller, sql),
     ).rejects.toThrow("Workspace not found");
@@ -173,11 +189,27 @@ describe("voice console persistence", () => {
     await saveVoiceSetupChecklist(userId, workspace.id, { ...completeChecklist, carrier: "att" }, sql);
     expect((await getVoiceConsoleState(userId, workspace.id, sql)).readyForMissedCalls).toBe(false);
     await expect(verifyForwardedTestCall(userId, workspace.id, caller, sql)).rejects.toThrow("unverified");
-    await admit(await completedTest("accepted", caller));
+    await forwardedCall("accepted");
     await expect(verifyForwardedTestCall(userId, workspace.id, caller, sql)).rejects.toThrow("unverified");
-    await admit(await completedTest("declined", null));
+    await forwardedCall("declined");
+    await sweepVoiceRetention(sql, { deleteCall });
     await verifyForwardedTestCall(userId, workspace.id, caller, sql);
     expect((await getVoiceConsoleState(userId, workspace.id, sql)).readyForMissedCalls).toBe(true);
+    // A settled call with no analysis must still reach the operator and deletion worker.
+    const missingId = await forwardedCall();
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    await sweepVoiceRetention(sql, { deleteCall });
+    expect(deleteCall).not.toHaveBeenCalledWith(missingId);
+    await sql.query(
+      `update voice_webhook_events set received_at = now() - interval '11 minutes'
+        where workspace_id = $1 and event_type = 'call_ended'`, [workspace.id],
+    );
+    expect((await sweepVoiceRetention(sql, { deleteCall })).missingAnalyses).toBe(1);
+    expect(log).toHaveBeenCalledWith("[voice-ops]", expect.objectContaining({
+      kind: "call_processing_error", operation: "missing_call_analysis",
+    }));
+    expect(deleteCall).toHaveBeenCalledWith(missingId);
+    expect((await sweepVoiceRetention(sql, { deleteCall })).missingAnalyses).toBe(0);
     await sql.query(
       "update agent_profiles set business_phone = $2, updated_at = now() where workspace_id = $1",
       [workspace.id, "+16195550104"],

@@ -211,9 +211,12 @@ async function getBillingBinding(
   const rows = await sql.query<BillingBindingRow>(
     `select e.stripe_customer_id, e.stripe_subscription_id, e.status,
             e.billing_verified_at, e.billing_event_id,
-            exists (select 1 from workspace_entitlements other
-                     where other.stripe_customer_id = e.stripe_customer_id
-                       and other.workspace_id <> e.workspace_id) as customer_shared
+            (exists (select 1 from workspace_entitlements other
+                      where other.stripe_customer_id = e.stripe_customer_id
+                        and other.workspace_id <> e.workspace_id)
+             or exists (select 1 from social_stripe_customers social
+                         where social.stripe_customer_id = e.stripe_customer_id
+                           and social.workspace_id <> e.workspace_id)) as customer_shared
        from workspace_entitlements e
       where e.workspace_id = $1 and e.product = 'voice_assistant'
       limit 1`,
@@ -281,6 +284,7 @@ async function betaCheckoutVerified(
       where e.event_id = $1 and e.livemode = $2
         and e.event_type = 'invoice.paid'
         and e.processing_state = 'processed' and e.outcome_code = 'ENTITLEMENT_SYNCED'
+        and e.policy_reconciliation_state = 'completed'
         and b.stripe_price_id = $3`,
     [eventId, config.expectedLivemode, config.priceId],
   );
@@ -353,7 +357,7 @@ export async function getVoiceBillingAvailability(
     }
   }
   let message =
-    "$23 per month includes 200 inbound AI minutes. New calls pause when completed-call usage reaches 200 minutes. Any calls already in progress may finish. No overage is charged.";
+    "$23 per month includes 200 inbound AI minutes. New calls pause when all minutes are used or reserved for active calls. Any calls already in progress may finish. No overage is charged.";
   if (binding?.customer_shared) {
     message += " Contact beta support to review your billing account.";
   } else if (existingSubscription) {
@@ -976,14 +980,44 @@ export async function applyResolvedVoiceBillingEvent(
   queuePolicyReconciliation = false,
 ): Promise<{ state: "processed" | "ignored" | "duplicate"; outcomeCode: string }> {
   const sql = sqlOverride ?? (await getSql());
-  if (resolution.kind === "ignore") {
-    return applyResolvedVoiceBillingEventUnlocked(
-      resolution, sql, queuePolicyReconciliation,
-    );
-  }
-  return applyResolvedVoiceBillingEventUnlocked(
-    resolution, sql, queuePolicyReconciliation,
-  );
+  const event = resolution.kind === "apply" ? resolution.update : resolution;
+  return sql.transaction(async tx => {
+    // Two parallel deliveries can resolve different current Stripe snapshots.
+    // Serialize their database writes before testing the durable event key.
+    await tx.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [event.eventId]);
+    let effective = resolution;
+    const lostPlan = resolution.kind === "ignore" &&
+      ["METADATA_MISMATCH", "PRICE_MISMATCH"].includes(resolution.outcomeCode);
+    if (event.customerId && event.subscriptionId &&
+        (event.eventType === "customer.subscription.deleted" ||
+          (event.eventType === "customer.subscription.updated" && lostPlan))) {
+      // Removal events can arrive after the voice item or its metadata has
+      // disappeared. Only the established customer/subscription pair can revoke.
+      const [binding] = await tx.query<{
+        workspace_id: string; user_id: string; stripe_price_id: string;
+        period_start: string | null; period_end: string | null;
+      }>(
+        `select e.workspace_id, m.user_id, e.stripe_price_id,
+                e.current_period_start::text as period_start, e.current_period_end::text as period_end
+           from workspace_entitlements e
+           join workspace_memberships m on m.workspace_id=e.workspace_id and m.role='owner'
+               and e.workspace_id='personal:' || m.user_id
+          where e.product='voice_assistant' and e.stripe_customer_id=$1 and e.stripe_subscription_id=$2
+            and e.stripe_price_id is not null
+          for update of e`, [event.customerId, event.subscriptionId],
+      );
+      if (binding) {
+        effective = { kind: "apply", update: {
+          ...event,
+          customerId: event.customerId, subscriptionId: event.subscriptionId,
+          workspaceId: binding.workspace_id, userId: binding.user_id, priceId: binding.stripe_price_id,
+          status: event.eventType === "customer.subscription.deleted" ? "canceled" : "inactive",
+          periodStart: binding.period_start, periodEnd: binding.period_end,
+        } };
+      }
+    }
+    return applyResolvedVoiceBillingEventUnlocked(effective, tx, queuePolicyReconciliation);
+  });
 }
 
 async function recordVoiceStripePolicyResult(
@@ -1000,7 +1034,7 @@ async function recordVoiceStripePolicyResult(
                                           else now() + interval '1 minute' end,
             policy_reconciled_at = case when $2 then now() else null end,
             policy_error = case when $2 then null else $3 end
-      where event_id = $1 and processing_state = 'processed'`,
+      where event_id = $1 and processing_state = 'processed' and policy_reconciliation_state = 'pending'`,
     [eventId, success, error?.slice(0, 1_000) ?? null],
   );
 }
@@ -1068,38 +1102,48 @@ export async function processVoiceStripeEvent(
 ): Promise<{ state: "processed" | "ignored" | "duplicate"; outcomeCode: string }> {
   const config = deps.config ?? getVoiceStripeConfig();
   if (!config) throw new Error("Voice billing is not configured");
-  const stripe = deps.stripe ?? (await createVoiceStripeClient(config.secretKey));
-  const payloadSha256 = createHash("sha256").update(rawBody).digest("hex");
-  const resolution = await resolveVoiceBillingEvent(
-    event,
-    payloadSha256,
-    config,
-    stripe,
+  if (!validEventEnvelope(event)) throw new Error("Invalid verified Stripe event envelope");
+  const sql = deps.sql ?? await getSql();
+  const [receipt] = await sql.query<{ event_id: string }>(
+    "select event_id from voice_stripe_events where event_id=$1", [event.id],
   );
-  const applied = await applyResolvedVoiceBillingEvent(resolution, deps.sql, true);
-  if (resolution.kind === "apply" && applied.state !== "ignored") {
+  let applied: Awaited<ReturnType<typeof applyResolvedVoiceBillingEvent>> = {
+    state: "duplicate", outcomeCode: "DUPLICATE_EVENT",
+  };
+  if (!receipt) {
+    const stripe = deps.stripe ?? await createVoiceStripeClient(config.secretKey);
+    const payloadSha256 = createHash("sha256").update(rawBody).digest("hex");
+    const resolution = await resolveVoiceBillingEvent(event, payloadSha256, config, stripe);
+    applied = await applyResolvedVoiceBillingEvent(resolution, sql, true);
+  }
+  if (applied.state === "ignored" || event.livemode !== config.expectedLivemode) return applied;
+  const [pending] = await sql.query<{ workspace_id: string }>(
+    `select workspace_id from voice_stripe_events where event_id=$1 and livemode=$2 and workspace_id is not null
+       and processing_state='processed' and policy_reconciliation_state='pending'`, [event.id, event.livemode],
+  );
+  if (pending) {
     const reconcile =
       deps.reconcileWorkspacePolicy ??
       (await import("./maintenance.server")).reconcileWorkspaceVoicePolicy;
     try {
-      const policy = await reconcile(resolution.update.workspaceId, deps.sql);
+      const policy = await reconcile(pending.workspace_id, sql);
       await recordVoiceStripePolicyResult(
-        resolution.update.eventId,
+        event.id,
         policy.failed === 0,
         policy.failed === 0
           ? null
           : "Voice provider policy reconciliation is still pending",
-        deps.sql ?? (await getSql()),
+        sql,
       );
     } catch (error) {
       // The signed event and entitlement are already durable. Leave its policy
       // work pending for the internal worker instead of depending on Stripe to
       // redeliver the original event.
       await recordVoiceStripePolicyResult(
-        resolution.update.eventId,
+        event.id,
         false,
         error instanceof Error ? error.message : "Unknown policy error",
-        deps.sql ?? (await getSql()),
+        sql,
       );
     }
   }

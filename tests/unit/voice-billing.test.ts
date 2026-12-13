@@ -243,8 +243,10 @@ describe("Voice Assistant Stripe billing", () => {
       await expect(checkout(userId, workspace.id)).rejects.toThrow(/enrollment is closed/);
       expect(stripe.checkout.sessions.create).not.toHaveBeenCalled();
       await processVoiceStripeEvent(signedEvent, "verified-invoice-body", {
-        config, stripe, sql,
+        config, stripe, sql, reconcileWorkspacePolicy: async () => ({ failed: 1 }),
       });
+      await expect(checkout(userId, workspace.id)).rejects.toThrow(/enrollment is closed/);
+      await processVoiceStripeEvent(signedEvent, "verified-invoice-body", { config, stripe, sql });
       await expect(checkout(otherId, other.id)).rejects.toThrow(/enrollment is closed/);
       await expect(checkout(userId, other.id)).rejects.toThrow();
       await expect(checkout(userId, workspace.id, { ...config, expectedLivemode: true }))
@@ -348,6 +350,12 @@ describe("Voice Assistant Stripe billing", () => {
       [owner.id, otherId]);
     await expect(portal(ownerId, owner.id)).resolves.toHaveProperty("url");
     await expect(portal(otherId, owner.id)).rejects.toThrow(/Workspace not found/);
+    await sql.query(
+      "insert into social_stripe_customers (workspace_id, stripe_customer_id, created_by_user_id) values ($1,$2,$3)",
+      [other.id, customerId, otherId],
+    );
+    await expect(portal(ownerId, owner.id)).rejects.toThrow(/No verified/);
+    await sql.query("delete from social_stripe_customers where workspace_id=$1", [other.id]);
     await bind(other.id);
     await expect(portal(ownerId, owner.id)).rejects.toThrow(/No verified/);
     await expect(portal(otherId, other.id)).rejects.toThrow(/No verified/);
@@ -578,6 +586,46 @@ describe("Voice Assistant Stripe billing", () => {
     });
   });
 
+  it("revokes only the bound Voice subscription when its plan is removed or deleted", async () => {
+    const sql = await getSql();
+    const userId = `voice-plan-change-${randomUUID()}`;
+    const workspace = await ensurePersonalWorkspace(userId, sql);
+    const current = subscription({ product: "voice_assistant", workspace_id: workspace.id, user_id: userId });
+    const subId = `sub_${randomUUID()}`;
+    const customerId = `cus_${randomUUID()}`;
+    current.id = subId;
+    current.customer = customerId;
+    const stripe = fakeStripe({ subscriptions: { retrieve: vi.fn(async () => current) } });
+    const deps = { sql, config, stripe, reconcileWorkspacePolicy: vi.fn(async () => ({ failed: 0 })) };
+    let created = 1_787_000_100;
+    const deliver = (type: string) => processVoiceStripeEvent(
+      event(type, { id: current.id }, { created: created++ }), "signed-lifecycle-body", deps,
+    );
+    const binding = async () => (await sql.query<{ status: string; stripe_subscription_id: string }>(
+      "select status, stripe_subscription_id from workspace_entitlements where workspace_id=$1 and product='voice_assistant'",
+      [workspace.id],
+    ))[0];
+
+    expect((await deliver("customer.subscription.created")).state).toBe("processed");
+    expect(await binding()).toEqual({ status: "active", stripe_subscription_id: subId });
+    current.items = { data: [{ price: "price_another_product", quantity: 1 }] };
+    current.id = "sub_unrelated";
+    expect((await deliver("customer.subscription.updated")).state).toBe("ignored");
+    current.id = subId;
+    current.customer = "cus_unrelated";
+    expect((await deliver("customer.subscription.updated")).state).toBe("ignored");
+    expect(await binding()).toEqual({ status: "active", stripe_subscription_id: subId });
+
+    current.customer = customerId;
+    expect((await deliver("customer.subscription.updated")).state).toBe("processed");
+    expect(await binding()).toEqual({ status: "inactive", stripe_subscription_id: subId });
+    current.metadata = {};
+    current.items = { data: [] };
+    expect((await deliver("customer.subscription.deleted")).state).toBe("processed");
+    expect(await binding()).toEqual({ status: "canceled", stripe_subscription_id: subId });
+    expect(deps.reconcileWorkspacePolicy).toHaveBeenCalledTimes(3);
+  });
+
   it("audits but never grants a signed event for a non-member identity", async () => {
     const ownerId = `voice-owner-${randomUUID()}`;
     const workspace = await ensurePersonalWorkspace(ownerId);
@@ -705,7 +753,7 @@ describe("Voice Assistant Stripe billing", () => {
     expect(converged[0]?.policy_reconciled_at).toBeTruthy();
   });
 
-  it("reconciles only the event workspace after commit and on duplicate retry", async () => {
+  it("retries pending reconciliation against the recorded workspace after Stripe metadata changes", async () => {
     const userId = `voice-policy-${randomUUID()}`;
     const workspace = await ensurePersonalWorkspace(userId);
     const sql = await getSql();
@@ -721,11 +769,22 @@ describe("Voice Assistant Stripe billing", () => {
     const signedEvent = event("customer.subscription.updated", {
       id: current.id,
     });
-    const reconcileWorkspacePolicy = vi.fn(async () => ({ failed: 0 }));
+    const reconcileWorkspacePolicy = vi.fn(async () => ({ failed: 0 }))
+      .mockResolvedValueOnce({ failed: 1 });
     const deps = { sql, config, stripe, reconcileWorkspacePolicy };
 
     const first = await processVoiceStripeEvent(signedEvent, "signed-body", deps);
+    const otherId = `voice-policy-other-${randomUUID()}`;
+    const other = await ensurePersonalWorkspace(otherId, sql);
+    current.metadata = { product: "voice_assistant", workspace_id: other.id, user_id: otherId };
     const replay = await processVoiceStripeEvent(signedEvent, "signed-body", deps);
+    await processVoiceStripeEvent(signedEvent, "signed-body", deps);
+    expect(stripe.subscriptions.retrieve).toHaveBeenCalledTimes(1);
+    expect(reconcileWorkspacePolicy).toHaveBeenCalledTimes(2);
+    const [receipt] = await sql.query<{ workspace_id: string; policy_reconciliation_state: string }>(
+      "select workspace_id, policy_reconciliation_state from voice_stripe_events where event_id=$1", [signedEvent.id],
+    );
+    expect(receipt).toEqual({ workspace_id: workspace.id, policy_reconciliation_state: "completed" });
     expect(first.state).toBe("processed");
     expect(replay.state).toBe("duplicate");
     expect(reconcileWorkspacePolicy).toHaveBeenNthCalledWith(

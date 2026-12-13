@@ -261,7 +261,10 @@ async function reconcileOneWorkspace(
                     error_code = $1,
                     error_message = 'Voice billing or allowance must be resolved before setup can continue.',
                     lease_expires_at = null,
-                    next_attempt_at = now() + interval '15 minutes',
+                    next_attempt_at = case
+                      when step = 'reserve_number' and number_purchase_attempted_at is not null
+                           and twilio_phone_number_sid is null then coalesce(next_attempt_at, now())
+                      else now() + interval '15 minutes' end,
                     updated_at = now()
               where workspace_id = $2 and step <> 'completed'
                 and state in ('pending','running','failed','setup_required','blocked')`,
@@ -412,6 +415,7 @@ export interface VoiceRetentionResult {
   recordingUrlsExpired: number;
   transcriptsExpired: number;
   webhookEventsDeleted: number;
+  missingAnalyses: number;
   providerDeletesRetried: number;
   providerDeletesFailed: number;
 }
@@ -460,6 +464,23 @@ export async function sweepVoiceRetention(
           or urgency is not null or summary is not null)
       returning id`,
   );
+
+  // A usage receipt can arrive without the later consent classification.
+  // Give analysis ten minutes after the signed end event before deleting.
+  const missingAnalyses = await sql.query<{ id: string }>(
+    `update voice_calls c
+        set provider_delete_required = true, updated_at = now()
+       from voice_webhook_events e
+      where e.provider = 'retell' and e.event_type = 'call_ended'
+        and e.signature_verified and e.received_at < now() - interval '10 minutes'
+        and e.workspace_id = c.workspace_id and e.provider_call_id = c.retell_call_id
+        and c.status in ('ended', 'failed') and c.consent_state = 'unknown'
+        and c.provider_deleted_at is null and not c.provider_delete_required
+      returning c.id`,
+  );
+  if (missingAnalyses.length) {
+    await reportVoiceOperationalEvent("call_processing_error", { operation: "missing_call_analysis" });
+  }
 
   const pendingDeletes = await sql.query<{ id: string; workspace_id: string; retell_call_id: string }>(
     `select id, workspace_id, retell_call_id from voice_calls
@@ -517,6 +538,7 @@ export async function sweepVoiceRetention(
     recordingUrlsExpired: recordings.length,
     transcriptsExpired: transcripts.length,
     webhookEventsDeleted: deletedEvents.length,
+    missingAnalyses: missingAnalyses.length,
     providerDeletesRetried,
     providerDeletesFailed,
   };

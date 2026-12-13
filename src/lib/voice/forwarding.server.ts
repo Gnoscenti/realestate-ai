@@ -1,5 +1,6 @@
 import { getSql, type Sql } from "@/lib/db";
 import { requireSoloVoiceWorkspace } from "./repository.server";
+import { northAmericanPhone } from "./types";
 
 /** Bind the checklist to a real forwarded, consented call on this number. */
 export async function verifyForwardedTestCall(
@@ -10,10 +11,9 @@ export async function verifyForwardedTestCall(
 ): Promise<void> {
   const sql = sqlOverride ?? (await getSql());
   await requireSoloVoiceWorkspace(userId, workspaceId, sql);
-  const digits = testCaller.replace(/[() .+-]/g, "");
-  if (!/^1?\d{10}$/.test(digits))
+  const caller = northAmericanPhone(testCaller);
+  if (!caller)
     throw new Error("Enter the US number used for the consented test.");
-  const caller = "+1" + digits.slice(-10);
 
   // Only the signed pre-answer webhook creates an admission. It validates
   // conditional diversion from the realtor's original business line.
@@ -23,7 +23,7 @@ export async function verifyForwardedTestCall(
         where workspace_id = $1 for update
      ), completed_tests as (
        select c.id, c.assistant_id, c.phone_number_id, c.consent_state, c.from_number,
-              c.ended_at, prompt.version
+              c.ended_at, c.provider_deleted_at, c.provider_delete_required, prompt.version
          from voice_call_admissions d
          join checklist on checklist.workspace_id = d.workspace_id
           and (checklist.forwarding_changed_at is null or d.admitted_at >= checklist.forwarding_changed_at)
@@ -50,7 +50,8 @@ export async function verifyForwardedTestCall(
         where accepted.consent_state = 'accepted' and accepted.from_number = $2
           and exists (select 1 from completed_tests declined
             where declined.phone_number_id = accepted.phone_number_id
-              and declined.consent_state = 'declined' and declined.from_number is null)
+              and declined.consent_state = 'declined' and declined.from_number is null
+              and declined.provider_deleted_at is not null and not declined.provider_delete_required)
         order by accepted.ended_at desc limit 1
      ) update voice_setup_checklists s set ready_at = now(), verified_call_id = f.id,
           verified_prompt_version = f.version
@@ -62,6 +63,6 @@ export async function verifyForwardedTestCall(
   );
   if (!result.length)
     throw new Error(
-      "Forwarding is unverified. Save the checklist and check that both the consented and declined test calls have appeared in Call Logs. Use the original business line and verify within 30 minutes.",
+      "Forwarding is unverified. Save the checklist and check both forwarded calls in Call Logs. Allow five minutes for the provider to delete the declined call, then verify within 30 minutes.",
     );
 }

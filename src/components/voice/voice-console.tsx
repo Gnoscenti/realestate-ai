@@ -193,7 +193,7 @@ function SetupSummary({ state }: { state: VoiceConsoleState }) {
             <CopyNumberButton number={state.setup.phoneNumber} />
           ) : (
             <p className="text-xs text-[var(--color-fg-muted)]">
-              No number has been purchased for this workspace.
+              This workspace has no assigned number.
             </p>
           )}
         </CardContent>
@@ -205,7 +205,7 @@ function SetupSummary({ state }: { state: VoiceConsoleState }) {
         </CardHeader>
         <CardContent className="text-xs text-[var(--color-fg-muted)]">
           {state.entitlement.state === "active"
-            ? `${Math.floor(state.entitlement.remainingSeconds / 60)} of ${Math.floor(state.entitlement.allowanceSeconds / 60)} included minutes remain${state.entitlement.periodEnd ? ` through ${new Date(state.entitlement.periodEnd).toLocaleDateString()}` : ""}.`
+            ? `${Math.floor(state.entitlement.usedSeconds / 60)} of ${Math.floor(state.entitlement.allowanceSeconds / 60)} included minutes used on completed calls${state.entitlement.periodEnd ? ` in the period ending ${new Date(state.entitlement.periodEnd).toLocaleDateString()}` : ""}.`
             : state.entitlement.state === "setup_required"
               ? "The Voice Assistant billing connection has not been verified for this workspace."
               : state.entitlement.state === "allowance_exhausted"
@@ -443,8 +443,8 @@ function ProvisioningPanel({
                 : "The premium add-on must be active and current before a number can be purchased."}
             {state.entitlement.reason !== "VOICE_SOLE_MEMBERSHIP_REQUIRED" && (
               <p className="mt-2 text-xs text-[var(--color-fg-subtle)]">
-                Use the billing panel above. A completed checkout unlocks
-                provisioning after its signed Stripe webhook is processed.
+                The billing panel shows your subscription status. Number setup
+                requires a current subscription verified by Stripe.
               </p>
             )}
           </div>
@@ -591,14 +591,14 @@ function PromptPanel({
           2. Set the broker-approved call context
         </CardTitle>
         <CardDescription>
-          Your verified profile is injected by the server. These fields tune
-          the greeting and intake only; they cannot enable outbound calls,
-          texting, transfers, pricing advice, negotiation, or MLS claims.
+          The assistant starts with the AI disclosure and asks for consent to
+          recording and transcription. After the caller agrees, it uses your
+          saved profile and intake preferences to take a message.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
         <div>
-          <Label htmlFor="voice-greeting">Opening greeting</Label>
+          <Label htmlFor="voice-greeting">Greeting after consent</Label>
           <Textarea
             id="voice-greeting"
             className="mt-1.5 min-h-24"
@@ -1107,8 +1107,8 @@ function CallLogs({ state }: { state: VoiceConsoleState }) {
               Inbound call records
             </CardTitle>
             <CardDescription className="mt-1">
-              Caller details, requested appointment time, urgency, transcript,
-              and consented recording link received from Retell.
+              After a caller consents, review their message, callback details and
+              any appointment request. Recordings are available for a limited time.
             </CardDescription>
           </div>
           <Button
@@ -1232,12 +1232,12 @@ export function VoiceConsole() {
     );
     if (result === "returned") {
       toast.message(
-        "Payment was submitted. Voice setup remains locked until the verified Stripe webhook arrives; refresh if confirmation takes a moment.",
+        "Checking your Voice Assistant subscription. If Stripe confirmation is pending, refresh this page in a moment.",
       );
       void load();
     } else if (result === "canceled") {
       toast.message(
-        "Voice Assistant checkout was canceled. No access was granted.",
+        "You returned from Voice Assistant checkout. Your current subscription status appears below.",
       );
     }
   }, [load]);

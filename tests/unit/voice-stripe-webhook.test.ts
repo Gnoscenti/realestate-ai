@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import Stripe from "stripe";
 import { describe, expect, it, vi } from "vitest";
+import { getSql } from "../../src/lib/db";
+import { ensurePersonalWorkspace } from "../../src/lib/workspaces/repository.server";
 import type {
   StripeClientLike,
   StripeEventLike,
@@ -24,29 +26,78 @@ function stripeWithVerifier(
 }
 
 describe("Stripe voice webhook HTTP boundary", () => {
-  it("accepts a current Stripe SDK signature and rejects an altered body", async () => {
+  it("applies one paid-invoice receipt and entitlement across signed HTTP replays", async () => {
+    const sql = await getSql();
+    const fixtureId = randomUUID().replaceAll("-", "");
+    const userId = `voice-invoice-${fixtureId}`;
+    const workspace = await ensurePersonalWorkspace(userId, sql);
+    const invoiceId = `in_${fixtureId}`;
+    const subscriptionId = `sub_${fixtureId}`;
+    const customerId = `cus_${fixtureId}`;
+    const eventId = `evt_${fixtureId}`;
+    const periodStart = Math.floor(Date.now() / 1000) - 60;
+    const periodEnd = periodStart + 30 * 86_400;
     const sdk = new Stripe(config.secretKey);
+    const stripe = {
+      webhooks: sdk.webhooks as unknown as StripeClientLike["webhooks"],
+      prices: { retrieve: vi.fn().mockResolvedValue({
+        id: config.priceId, active: true, livemode: false, currency: "usd",
+        type: "recurring", unit_amount: 2_300, billing_scheme: "per_unit",
+        recurring: { interval: "month", interval_count: 1, usage_type: "licensed" },
+      }) },
+      invoices: { listLineItems: vi.fn(), retrieve: vi.fn().mockResolvedValue({
+        id: invoiceId, status: "paid", customer: customerId,
+        parent: { type: "subscription_details", subscription_details: { subscription: subscriptionId } },
+      }) },
+      subscriptions: { retrieve: vi.fn().mockResolvedValue({
+        id: subscriptionId, customer: customerId, status: "active",
+        metadata: { product: "voice_assistant", workspace_id: workspace.id, user_id: userId },
+        items: { data: [{ price: config.priceId, quantity: 1, current_period_start: periodStart, current_period_end: periodEnd }] },
+      }) },
+      checkout: { sessions: { create: vi.fn() } },
+      billingPortal: { sessions: { create: vi.fn() } },
+    } satisfies StripeClientLike;
     const raw = JSON.stringify({
-      id: `evt_${randomUUID().replaceAll("-", "")}`,
-      type: "checkout.session.completed",
-      created: Math.floor(Date.now() / 1000),
-      livemode: false,
-      data: { object: { id: "cs_test_signature" } },
+      id: eventId, type: "invoice.paid", created: periodStart, livemode: false,
+      data: { object: { id: invoiceId } },
     });
-    const signature = sdk.webhooks.generateTestHeaderString({
-      payload: raw,
-      secret: config.webhookSecret,
-    });
+    const signature = sdk.webhooks.generateTestHeaderString({ payload: raw, secret: config.webhookSecret });
     const receive = (body: string) => receiveStripeWebhook(
       new Request("https://app.example/api/webhooks/stripe", {
         method: "POST",
         headers: { "stripe-signature": signature },
         body,
       }),
-      { config, stripe: sdk as unknown as StripeClientLike },
+      { config, stripe },
     );
-    expect((await receive(raw)).status).toBe(204);
+    const readReceipt = () => sql.query(
+      `select r.event_type, r.object_id, r.workspace_id, r.outcome_code, r.policy_reconciliation_state,
+              e.status, e.stripe_customer_id, e.stripe_subscription_id, e.stripe_price_id,
+              e.included_units, e.overage_authorized, e.billing_verified_at,
+              extract(epoch from e.current_period_start)::double precision as period_start,
+              extract(epoch from e.current_period_end)::double precision as period_end
+         from voice_stripe_events r
+         join workspace_entitlements e on e.workspace_id = r.workspace_id and e.billing_event_id = r.event_id
+        where r.event_id = $1 and e.product = 'voice_assistant'`,
+      [eventId],
+    );
+
     expect((await receive(raw + " ")).status).toBe(400);
+    expect(stripe.invoices.retrieve).not.toHaveBeenCalled();
+    expect((await receive(raw)).status).toBe(204);
+    expect(stripe.prices.retrieve).toHaveBeenCalledWith(config.priceId);
+    expect(stripe.invoices.retrieve).toHaveBeenCalledWith(invoiceId);
+    expect(stripe.subscriptions.retrieve).toHaveBeenCalledWith(subscriptionId);
+    const first = await readReceipt();
+    expect(first).toEqual([{
+      event_type: "invoice.paid", object_id: invoiceId, workspace_id: workspace.id,
+      outcome_code: "ENTITLEMENT_SYNCED", policy_reconciliation_state: "completed",
+      status: "active", stripe_customer_id: customerId, stripe_subscription_id: subscriptionId,
+      stripe_price_id: config.priceId, included_units: 12_000, overage_authorized: false,
+      billing_verified_at: expect.anything(), period_start: periodStart, period_end: periodEnd,
+    }]);
+    expect((await receive(raw)).status).toBe(204);
+    expect(await readReceipt()).toEqual(first);
   });
 
   it("verifies the exact raw body before acknowledging and deduplicates replay", async () => {

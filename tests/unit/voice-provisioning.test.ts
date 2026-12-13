@@ -17,6 +17,7 @@ import { getVoiceConsoleState } from "../../src/lib/voice/console.server";
 import { reconcileVoicePolicies } from "../../src/lib/voice/maintenance.server";
 import {
   advanceMyVoiceProvisioning,
+  processVoiceProvisioningBatch,
   provisionVoiceAssistant,
   retryReviewedVoiceDeadLetter,
   saveAndSyncVoicePrompt,
@@ -1788,6 +1789,89 @@ describe("voice provisioning policy", () => {
       job_step: "completed",
     });
     expect(safe[0]?.retell_binding_intent_at).toBeTruthy();
+  });
+
+  it("recovers a purchased number as paused after the worker lease and entitlement expire", async () => {
+    const { userId, workspace, sql } = await entitledWorkspace();
+    const { providers, calls } = mockProviders();
+    await provisionVoiceAssistant(userId, {
+      workspaceId: workspace.id, idempotencyKey: "recover-canceled-purchase",
+      areaCode: "503", confirmation: "PROVISION_NUMBER",
+    }, providers, sql);
+    for (let step = 0; step < 4; step++) {
+      await advanceMyVoiceProvisioning(userId, workspace.id, providers, sql);
+    }
+    // Twilio completed the POST before this worker crashed, leaving only its purchase marker.
+    await sql.query(
+      `update voice_provisioning_jobs set number_purchase_attempted_at = now(), state = 'running',
+          worker_token = 'interrupted', lease_expires_at = now() - interval '1 minute'
+        where workspace_id = $1 and step = 'reserve_number'`, [workspace.id],
+    );
+    await sql.query("update workspace_entitlements set status = 'canceled' where workspace_id = $1",
+      [workspace.id]);
+    const sid = `PN${randomUUID()}`;
+    const e164 = "+15035551498";
+    const inventory = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      expect(init?.method).toBe("GET");
+      const marker = new URL(String(url)).searchParams.get("FriendlyName");
+      return Response.json({ incoming_phone_numbers: [{ sid, phone_number: e164, friendly_name: marker }] });
+    });
+    const telephony = new TwilioTelephonyProvider({
+      accountSid: "AC1", username: "SK1", password: "test", fetchImpl: inventory,
+    });
+    const reserve = vi.fn(telephony.reserveLocalNumber.bind(telephony));
+    providers.telephony.reserveLocalNumber = reserve;
+
+    // The recurring policy sweep must leave this blocked job eligible for the provisioning worker.
+    await reconcileVoicePolicies(sql, providers.voice, workspace.id);
+    await reconcileVoicePolicies(sql, providers.voice, workspace.id);
+    const result = await processVoiceProvisioningBatch(sql, providers, 1, workspace.id);
+    expect(result).toMatchObject({ claimed: 1, blocked: 1, advanced: 0 });
+    expect(reserve).toHaveBeenCalledWith(expect.objectContaining({ reconcileOnly: true }));
+    expect(inventory).toHaveBeenCalledTimes(1);
+    expect(await sql.query(
+      `select j.state, j.twilio_phone_number_sid as job_sid, p.twilio_phone_number_sid as phone_sid,
+              p.e164, p.status, p.retell_imported_at
+         from voice_provisioning_jobs j join voice_phone_numbers p on p.workspace_id = j.workspace_id
+        where j.workspace_id = $1`, [workspace.id],
+    )).toEqual([{ state: "blocked", job_sid: sid, phone_sid: sid, e164, status: "paused", retell_imported_at: null }]);
+
+    await sql.query("update voice_provisioning_jobs set next_attempt_at = now() where workspace_id = $1",
+      [workspace.id]);
+    expect(await processVoiceProvisioningBatch(sql, providers, 1, workspace.id)).toMatchObject({ blocked: 1 });
+    expect(inventory).toHaveBeenCalledTimes(1);
+    expect(calls.configure).toBe(0);
+    expect(calls.import).toBe(0);
+    expect(calls.bind).toBe(0);
+  });
+
+  it("stops a fresh purchase if billing changes while Twilio inventory is being read", async () => {
+    const { userId, workspace, sql } = await entitledWorkspace();
+    const { providers } = mockProviders();
+    await provisionVoiceAssistant(userId, {
+      workspaceId: workspace.id, idempotencyKey: "cancel-during-inventory",
+      areaCode: "503", confirmation: "PROVISION_NUMBER",
+    }, providers, sql);
+    for (let step = 0; step < 4; step++) {
+      await advanceMyVoiceProvisioning(userId, workspace.id, providers, sql);
+    }
+    const methods: string[] = [];
+    const telephony = new TwilioTelephonyProvider({
+      accountSid: "AC1", username: "SK1", password: "test",
+      async fetchImpl(_url, init) {
+        methods.push(init?.method ?? "GET");
+        await sql.query("update workspace_entitlements set status = 'canceled' where workspace_id = $1",
+          [workspace.id]);
+        return Response.json({ incoming_phone_numbers: [] });
+      },
+    });
+    providers.telephony.reserveLocalNumber = telephony.reserveLocalNumber.bind(telephony);
+    expect(await processVoiceProvisioningBatch(sql, providers, 1, workspace.id)).toMatchObject({ blocked: 1 });
+    expect(methods).toEqual(["GET"]);
+    expect(await sql.query(
+      "select number_purchase_attempted_at from voice_provisioning_jobs where workspace_id = $1",
+      [workspace.id],
+    )).toEqual([{ number_purchase_attempted_at: null }]);
   });
 
   it("does not purchase a number after an inactive entitlement fence", async () => {

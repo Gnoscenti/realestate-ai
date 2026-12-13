@@ -24,13 +24,15 @@ export const voicePromptInputSchema = z.object({
 
 export type VoicePromptInput = z.input<typeof voicePromptInputSchema>;
 
+export const DEFAULT_VOICE_GREETING = "Thanks for calling. How can I help with your real-estate inquiry?";
+
 export const voicePromptCustomizationSchema = z.object({
   greeting: z
     .string()
     .trim()
     .min(10)
     .max(500)
-    .default("Thanks for calling. How can I help with your real-estate inquiry?"),
+    .default(DEFAULT_VOICE_GREETING),
   additionalInstructions: z.string().trim().max(4_000).default(""),
   collectLead: z.boolean().default(true),
   requestAppointment: z.boolean().default(true),

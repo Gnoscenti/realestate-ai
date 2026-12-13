@@ -35,7 +35,8 @@ async function runWebhookProcessor(request: Request): Promise<Response> {
     "error" in webhooks || webhooks.deadLettered > 0 || webhooks.quarantined > 0 ||
     "error" in stripePolicies || stripePolicies.pending > 0 ||
     "error" in policies || policies.failed > 0 ||
-    "error" in retention || retention.providerDeletesFailed > 0 || overdueCalls !== 0;
+    "error" in retention || retention.providerDeletesFailed > 0 ||
+    retention.missingAnalyses > 0 || overdueCalls !== 0;
   if (failed) {
     await reportVoiceOperationalEvent("call_processing_error", { operation: "maintenance_degraded" });
   }

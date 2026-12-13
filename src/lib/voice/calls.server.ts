@@ -123,6 +123,7 @@ export async function listVoiceCalls(
     `select id, retell_call_id, from_number, to_number, status,
             consent_state, consent_recorded_at, consent_evidence_source,
             transcript, case when audio_delete_after > now() and provider_recording_expires_at > now()
+                             and provider_deleted_at is null and not provider_delete_required
                              then provider_recording_url end as playable_recording_url,
             coalesce(transcript_delete_after, created_at + interval '90 days') > now() as within_retention,
             provider_recording_expires_at,
@@ -170,6 +171,7 @@ export async function readVoiceRecording(
       where id = $1 and workspace_id = $2 and consent_state = 'accepted'
         and provider_recording_url is not null and provider_recording_expires_at > now()
         and audio_delete_after > now()
+        and provider_deleted_at is null and not provider_delete_required
         and coalesce(transcript_delete_after, created_at + interval '90 days') > now()`,
     [callId, workspace.id],
   );
