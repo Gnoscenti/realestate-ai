@@ -78,7 +78,9 @@ export type AccessSource =
   | "stripe_intro"
   | "stripe_active"
   | "demo_checkout"
-  | "free_code";
+  | "free_code"
+  /** A seat on a brokerage license; ends on the license end date. */
+  | "org_license";
 
 export type SubscriptionStatus =
   | "none"
@@ -132,6 +134,51 @@ export function normalizeCode(raw: string): string {
 export function findFreeCode(raw: string) {
   const n = normalizeCode(raw);
   return FREE_ACCESS_CODES.find((c) => c.code === n) ?? null;
+}
+
+/** Where the server says access comes from (see entitlement.server.ts). */
+export type ServerAccessSource = "none" | "stripe" | "demo" | "code" | "org_license";
+
+/**
+ * How a server grant is mirrored in the browser. A brokerage seat is mirrored
+ * as dated "active" access, never as "code", which the browser treats as
+ * open-ended.
+ */
+export function mirrorAccessFor(
+  source: ServerAccessSource,
+): Pick<BillingState, "status" | "source"> {
+  if (source === "code") return { status: "code", source: "free_code" };
+  if (source === "org_license") return { status: "active", source: "org_license" };
+  if (source === "demo") return { status: "trialing", source: "demo_checkout" };
+  return { status: "trialing", source: "stripe_intro" };
+}
+
+/**
+ * The browser billing state after the server reports `entitlement`, or null
+ * when nothing needs to change. Shared by the app shell's access check and
+ * every place that grants access, so they can never mirror a grant differently.
+ */
+export function mirrorEntitlement(
+  billing: BillingState,
+  entitlement: { active: boolean; source: ServerAccessSource; currentPeriodEnd: string | null },
+  now: Date = new Date(),
+): BillingState | null {
+  if (!entitlement.active) return null;
+  const fromOrg = entitlement.source === "org_license";
+  const changed =
+    !hasAppAccess(billing) ||
+    billing.currentPeriodEnd !== entitlement.currentPeriodEnd ||
+    (billing.source === "org_license") !== fromOrg;
+  if (!changed) return null;
+  return {
+    ...billing,
+    ...mirrorAccessFor(entitlement.source),
+    currentPeriodEnd: entitlement.currentPeriodEnd,
+    introEndsAt: entitlement.source === "code" || fromOrg ? null : entitlement.currentPeriodEnd,
+    redeemedCode: fromOrg ? null : billing.redeemedCode,
+    activatedAt: billing.activatedAt || now.toISOString(),
+    isDemo: entitlement.source === "demo",
+  };
 }
 
 /** Has paid / code access to the product */

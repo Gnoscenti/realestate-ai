@@ -12,7 +12,7 @@ export default defineConfig({
     fileParallelism: false,
     include: [
       "tests/unit/compliance-ledger.test.ts", "tests/unit/workspace-repository.test.ts", "tests/unit/citelock-repository.test.ts",
-      "tests/unit/entitlement.test.ts", "tests/unit/social-desk.test.ts",
+      "tests/unit/entitlement.test.ts", "tests/unit/org-license.test.ts", "tests/unit/social-desk.test.ts",
       "tests/unit/social-dispatch.test.ts", "tests/unit/visibility-engine.test.ts",
       "tests/unit/visibility-subjects.test.ts", "tests/unit/citelock-guide.test.ts",
       "tests/unit/inbox-drafts-repository.test.ts",
