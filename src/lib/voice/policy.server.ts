@@ -38,9 +38,8 @@ const iso = (value: string | Date | null): string | null => {
 /**
  * Billing truth is intentionally fail-closed. An `active` row alone is not an
  * entitlement: it must carry IDs and an event marker written by a trusted
- * Stripe webhook. This repository does not yet include that product/webhook,
- * so production remains `setup_required` until the external billing gate is
- * implemented rather than inventing an entitlement.
+ * Stripe webhook. Checkout, account invitation and browser redirects cannot
+ * create or extend the billing period.
  */
 export async function getVoiceAllowanceStatus(
   workspaceId: string,

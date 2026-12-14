@@ -143,13 +143,13 @@ function BusinessStartForUser({ name, email }: { name?: string | null; email?: s
             <Button asChild variant="outline" className="min-h-14 whitespace-normal">
               <Link to="/voice">
                 <Phone className="h-4 w-4" />
-                Set up missed-call assistant
+                Explore the missed-call beta
               </Link>
             </Button>
           ) : (
             <Button variant="outline" className="min-h-14 whitespace-normal" disabled>
               <Phone className="h-4 w-4" />
-              Set up missed-call assistant
+              Explore the missed-call beta
             </Button>
           )}
         </div>

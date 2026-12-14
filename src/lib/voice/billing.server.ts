@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { getSql, type Sql } from "@/lib/db";
-import { requireWorkspaceAccess } from "@/lib/workspaces/repository.server";
+import { hasSoleVoiceOwner, requireSoloVoiceWorkspace } from "./repository.server";
+import { getRetellWebhookApiKey, getVoiceEnvironment, getVoiceRecordingOrigin } from "./config.server";
+import { isVoiceAlertingConfigured } from "./monitoring.server";
 import { VOICE_BETA_ALLOWANCE_SECONDS } from "./policy.server";
 
 export const VOICE_BILLING_PRODUCT = "voice_assistant" as const;
@@ -18,6 +20,7 @@ export interface StripePriceLike {
   type: string;
   unit_amount: number | null;
   billing_scheme?: string;
+  product?: string | { active?: boolean; deleted?: boolean; livemode?: boolean } | null;
   recurring: {
     interval: string;
     interval_count: number;
@@ -51,20 +54,34 @@ export interface StripeSubscriptionLike {
   items?: { data?: StripeSubscriptionItemLike[] } | null;
 }
 
+interface StripeInvoiceLineLike {
+  id: string;
+  pricing?: { price_details?: { price?: string | { id?: string } } | null } | null;
+  price?: string | { id?: string } | null;
+}
+
 export interface StripeInvoiceLike {
   id: string;
+  customer?: string | { id?: string } | null;
+  livemode?: boolean;
   paid?: boolean;
   status?: string | null;
   period_start?: number;
   period_end?: number;
+  lines?: {
+    has_more: boolean;
+    data: StripeInvoiceLineLike[];
+  };
   parent?: {
     type?: string;
     subscription_details?: {
       subscription?: string | { id?: string } | null;
+      metadata?: Metadata | null;
     } | null;
   } | null;
   // Backward compatibility for webhook endpoints pinned before 2025-03-31.
   subscription?: string | { id?: string } | null;
+  subscription_details?: { metadata?: Metadata | null } | null;
 }
 
 export interface StripeEventLike {
@@ -77,7 +94,7 @@ export interface StripeEventLike {
 }
 
 export interface StripeClientLike {
-  prices: { retrieve(id: string): Promise<StripePriceLike> };
+  prices: { retrieve(id: string, params?: { expand: string[] }): Promise<StripePriceLike> };
   checkout: {
     sessions: {
       create(
@@ -99,6 +116,7 @@ export interface StripeClientLike {
   };
   invoices: {
     retrieve(id: string): Promise<StripeInvoiceLike>;
+    listLineItems(id: string, params: { starting_after: string; limit: number }): AsyncIterable<StripeInvoiceLineLike>;
   };
   webhooks: {
     constructEvent(
@@ -159,7 +177,7 @@ export function assertVoicePrice(
     price.billing_scheme !== "per_unit" ||
     price.recurring?.interval !== "month" ||
     price.recurring.interval_count !== 1 ||
-    (price.recurring.usage_type && price.recurring.usage_type !== "licensed")
+    price.recurring.usage_type !== "licensed"
   ) {
     throw new Error(
       "Voice billing is unavailable because the configured Stripe price is not the expected $23 USD monthly plan.",
@@ -167,8 +185,19 @@ export function assertVoicePrice(
   }
 }
 
+async function verifyCheckoutOffer(config: VoiceStripeConfig, stripe: StripeClientLike) {
+  const price = await stripe.prices.retrieve(config.priceId, { expand: ["product"] });
+  assertVoicePrice(price, config.priceId, config.expectedLivemode);
+  const product = price.product;
+  if (!product || typeof product !== "object" || product.deleted ||
+      product.active !== true || product.livemode !== config.expectedLivemode) {
+    throw new Error("Voice Assistant beta enrollment is closed for this Stripe product.");
+  }
+}
+
 interface BillingBindingRow {
   stripe_customer_id: string | null;
+  customer_shared: boolean;
   stripe_subscription_id: string | null;
   status: string | null;
   billing_verified_at: string | Date | null;
@@ -180,20 +209,116 @@ async function getBillingBinding(
   sql: Sql,
 ): Promise<BillingBindingRow | null> {
   const rows = await sql.query<BillingBindingRow>(
-    `select stripe_customer_id, stripe_subscription_id, status,
-            billing_verified_at, billing_event_id
-       from workspace_entitlements
-      where workspace_id = $1 and product = 'voice_assistant'
+    `select e.stripe_customer_id, e.stripe_subscription_id, e.status,
+            e.billing_verified_at, e.billing_event_id,
+            (exists (select 1 from workspace_entitlements other
+                      where other.stripe_customer_id = e.stripe_customer_id
+                        and other.workspace_id <> e.workspace_id)
+             or exists (select 1 from social_stripe_customers social
+                         where social.stripe_customer_id = e.stripe_customer_id
+                           and social.workspace_id <> e.workspace_id)) as customer_shared
+       from workspace_entitlements e
+      where e.workspace_id = $1 and e.product = 'voice_assistant'
       limit 1`,
     [workspaceId],
   );
   return rows[0] ?? null;
 }
 
+async function invoiceIncludesPrice(invoice: StripeInvoiceLike, priceId: string, stripe: StripeClientLike) {
+  const lines = invoice.lines;
+  if (!lines) return false;
+  const matches = (line: StripeInvoiceLineLike) =>
+    objectId(line.pricing?.price_details?.price ?? line.price) === priceId;
+  if (lines.data.some(matches)) return true;
+  const lastLineId = lines.data.at(-1)?.id;
+  if (!lines.has_more || !lastLineId) return false;
+  for await (const line of stripe.invoices.listLineItems(invoice.id, { starting_after: lastLineId, limit: 100 })) {
+    if (matches(line)) return true;
+  }
+  return false;
+}
+
+// Enrollment is separate from servicing existing subscriptions. A staged
+// rollout needs a signed invoice receipt from this database and Stripe mode.
+async function betaCheckoutVerified(
+  userId: string,
+  workspaceId: string,
+  config: VoiceStripeConfig,
+  sql: Sql,
+  stripeOverride?: StripeClientLike,
+): Promise<boolean> {
+  const invited = envValue("VOICE_BETA_INVITED_USER_IDS")
+    ?.split(",")
+    .some((id) => id.trim() === userId);
+  const eventId = envValue("VOICE_BETA_VERIFIED_STRIPE_EVENT_ID");
+  if (
+    !invited ||
+    !eventId ||
+    !isVoiceAlertingConfigured() ||
+    !getVoiceRecordingOrigin() ||
+    !envValue("CRON_SECRET") ||
+    (process.env.VERCEL_ENV === "production" && !config.expectedLivemode)
+  ) {
+    return false;
+  }
+  if (!(await hasSoleVoiceOwner(workspaceId, sql))) return false;
+  try {
+    getVoiceEnvironment();
+    getRetellWebhookApiKey();
+  } catch {
+    return false;
+  }
+  const rows = await sql.query<{
+    object_id: string | null;
+    workspace_id: string;
+    stripe_subscription_id: string;
+    stripe_customer_id: string;
+  }>(
+    `select e.object_id, e.workspace_id, e.stripe_subscription_id, e.stripe_customer_id
+       from voice_stripe_events e
+       join workspace_entitlements b on b.workspace_id = e.workspace_id
+         and b.product = 'voice_assistant'
+         and b.stripe_subscription_id = e.stripe_subscription_id
+         and b.stripe_customer_id = e.stripe_customer_id
+      where e.event_id = $1 and e.livemode = $2
+        and e.event_type = 'invoice.paid'
+        and e.processing_state = 'processed' and e.outcome_code = 'ENTITLEMENT_SYNCED'
+        and e.policy_reconciliation_state = 'completed'
+        and b.stripe_price_id = $3`,
+    [eventId, config.expectedLivemode, config.priceId],
+  );
+  const receipt = rows[0];
+  if (!receipt?.object_id) return false;
+  try {
+    const stripe = stripeOverride ?? await createVoiceStripeClient(config.secretKey);
+    const invoice = await stripe.invoices.retrieve(receipt.object_id);
+    const metadata =
+      invoice.parent?.subscription_details?.metadata ?? invoice.subscription_details?.metadata;
+    // The current subscription may have changed price or workspace since this
+    // invoice was paid. Verify the finalized invoice's own metadata and lines.
+    return (
+      invoice.id === receipt.object_id &&
+      invoice.status === "paid" &&
+      invoice.livemode === config.expectedLivemode &&
+      objectId(invoice.customer) === receipt.stripe_customer_id &&
+      subscriptionIdFromInvoice(invoice) === receipt.stripe_subscription_id &&
+      metadata?.product === VOICE_BILLING_PRODUCT &&
+      metadata.workspace_id === receipt.workspace_id &&
+      receipt.workspace_id === `personal:${metadata.user_id}` &&
+      await invoiceIncludesPrice(invoice, config.priceId, stripe)
+    );
+  } catch {
+    console.error("[voice-billing] beta invoice verification failed");
+    return false;
+  }
+}
+
 export async function getVoiceBillingAvailability(
   userId: string,
   workspaceId: string,
   sqlOverride?: Sql,
+  stripeOverride?: StripeClientLike,
 ): Promise<{
   monthlyPriceCents: 2300;
   includedMinutes: 200;
@@ -202,17 +327,13 @@ export async function getVoiceBillingAvailability(
   message: string;
 }> {
   const sql = sqlOverride ?? (await getSql());
-  const workspace = await requireWorkspaceAccess(
-    userId,
-    workspaceId,
-    ["owner", "admin"],
-    sql,
-  );
+  const workspace = await requireSoloVoiceWorkspace(userId, workspaceId, sql);
   const binding = await getBillingBinding(workspace.id, sql);
-  const configured = Boolean(getVoiceStripeConfig());
+  const config = getVoiceStripeConfig();
   const portalAvailable = Boolean(
-    configured &&
+    config &&
       binding?.stripe_customer_id &&
+      !binding.customer_shared &&
       binding.billing_verified_at,
   );
   const existingSubscription = Boolean(
@@ -220,16 +341,29 @@ export async function getVoiceBillingAvailability(
       binding.status &&
       !["inactive", "canceled"].includes(binding.status),
   );
-  const checkoutAvailable = configured && !existingSubscription;
-
+  let checkoutAvailable = false;
+  if (
+    config &&
+    !existingSubscription &&
+    !binding?.customer_shared &&
+    (await betaCheckoutVerified(userId, workspace.id, config, sql, stripeOverride))
+  ) {
+    try {
+      const stripe = stripeOverride ?? await createVoiceStripeClient(config.secretKey);
+      await verifyCheckoutOffer(config, stripe);
+      checkoutAvailable = true;
+    } catch {
+      console.error("[voice-billing] beta price verification failed");
+    }
+  }
   let message =
-    "$23 per month includes 200 completed inbound AI minutes. New calls pause after completed-call usage reaches 200 minutes; calls already in progress may finish. No overage is charged.";
-  if (!configured) {
-    message =
-      "Checkout is not configured. An administrator must add the Stripe voice price and verified webhook secrets.";
+    "$23 per month includes 200 inbound AI minutes. New calls pause when all minutes are used or reserved for active calls. Any calls already in progress may finish. No overage is charged.";
+  if (binding?.customer_shared) {
+    message += " Contact beta support to review your billing account.";
   } else if (existingSubscription) {
-    message =
-      "Use Stripe billing management to update payment details or cancel. Access changes only after a verified Stripe webhook.";
+    message += " Manage payment details or cancellation through Stripe.";
+  } else if (!checkoutAvailable) {
+    message += " Enrollment is closed for this account.";
   }
   return {
     monthlyPriceCents: VOICE_MONTHLY_PRICE_CENTS,
@@ -252,8 +386,7 @@ export async function createVoiceCheckoutForBinding(
   config: VoiceStripeConfig,
   stripe: StripeClientLike,
 ): Promise<{ url: string; sessionId: string }> {
-  const price = await stripe.prices.retrieve(config.priceId);
-  assertVoicePrice(price, config.priceId, config.expectedLivemode);
+  await verifyCheckoutOffer(config, stripe);
 
   const metadata = {
     product: VOICE_BILLING_PRODUCT,
@@ -302,19 +435,20 @@ export async function createVoiceCheckoutSession(
   } = {},
 ): Promise<{ url: string; sessionId: string }> {
   const sql = deps.sql ?? (await getSql());
-  const workspace = await requireWorkspaceAccess(
-    input.userId,
-    input.workspaceId,
-    ["owner", "admin"],
-    sql,
-  );
+  const workspace = await requireSoloVoiceWorkspace(input.userId, input.workspaceId, sql);
   const config = deps.config ?? getVoiceStripeConfig();
   if (!config) {
     throw new Error(
       "Voice checkout is unavailable until Stripe price and webhook settings are configured.",
     );
   }
+  if (!(await betaCheckoutVerified(input.userId, workspace.id, config, sql, deps.stripe))) {
+    throw new Error("Voice Assistant beta enrollment is closed for this account.");
+  }
   const binding = await getBillingBinding(workspace.id, sql);
+  if (binding?.customer_shared) {
+    throw new Error("Contact beta support to review your billing account.");
+  }
   if (
     binding?.stripe_subscription_id &&
     binding.status &&
@@ -349,16 +483,11 @@ export async function createVoicePortalSession(
   } = {},
 ): Promise<{ url: string }> {
   const sql = deps.sql ?? (await getSql());
-  const workspace = await requireWorkspaceAccess(
-    input.userId,
-    input.workspaceId,
-    ["owner", "admin"],
-    sql,
-  );
+  const workspace = await requireSoloVoiceWorkspace(input.userId, input.workspaceId, sql);
   const config = deps.config ?? getVoiceStripeConfig();
   if (!config) throw new Error("Voice billing is not configured");
   const binding = await getBillingBinding(workspace.id, sql);
-  if (!binding?.stripe_customer_id || !binding.billing_verified_at) {
+  if (!binding?.stripe_customer_id || !binding.billing_verified_at || binding.customer_shared) {
     throw new Error("No verified Voice Assistant billing account was found");
   }
   const stripe = deps.stripe ?? (await createVoiceStripeClient(config.secretKey));
@@ -693,9 +822,9 @@ async function applyResolvedVoiceBillingEventUnlocked(
 
   const membership = await sql.query<{ ok: boolean }>(
     `select true as ok
-       from workspace_memberships
-      where workspace_id = $1 and user_id = $2
-        and role in ('owner', 'admin')
+       from workspace_memberships m join workspaces w on w.id = m.workspace_id
+      where w.kind = 'personal' and w.id = ('personal:' || m.user_id)
+        and m.workspace_id = $1 and m.user_id = $2 and m.role = 'owner'
       limit 1`,
     [update.workspaceId, update.userId],
   );
@@ -732,9 +861,9 @@ async function applyResolvedVoiceBillingEventUnlocked(
   }>(
     `with allowed as (
        select 1
-         from workspace_memberships
-        where workspace_id = $8 and user_id = $9
-          and role in ('owner', 'admin')
+         from workspace_memberships m join workspaces w on w.id = m.workspace_id
+        where w.kind = 'personal' and w.id = ('personal:' || m.user_id)
+          and m.workspace_id = $8 and m.user_id = $9 and m.role = 'owner'
         limit 1
      ), entitlement as (
        insert into workspace_entitlements (
@@ -851,14 +980,44 @@ export async function applyResolvedVoiceBillingEvent(
   queuePolicyReconciliation = false,
 ): Promise<{ state: "processed" | "ignored" | "duplicate"; outcomeCode: string }> {
   const sql = sqlOverride ?? (await getSql());
-  if (resolution.kind === "ignore") {
-    return applyResolvedVoiceBillingEventUnlocked(
-      resolution, sql, queuePolicyReconciliation,
-    );
-  }
-  return applyResolvedVoiceBillingEventUnlocked(
-    resolution, sql, queuePolicyReconciliation,
-  );
+  const event = resolution.kind === "apply" ? resolution.update : resolution;
+  return sql.transaction(async tx => {
+    // Two parallel deliveries can resolve different current Stripe snapshots.
+    // Serialize their database writes before testing the durable event key.
+    await tx.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [event.eventId]);
+    let effective = resolution;
+    const lostPlan = resolution.kind === "ignore" &&
+      ["METADATA_MISMATCH", "PRICE_MISMATCH"].includes(resolution.outcomeCode);
+    if (event.customerId && event.subscriptionId &&
+        (event.eventType === "customer.subscription.deleted" ||
+          (event.eventType === "customer.subscription.updated" && lostPlan))) {
+      // Removal events can arrive after the voice item or its metadata has
+      // disappeared. Only the established customer/subscription pair can revoke.
+      const [binding] = await tx.query<{
+        workspace_id: string; user_id: string; stripe_price_id: string;
+        period_start: string | null; period_end: string | null;
+      }>(
+        `select e.workspace_id, m.user_id, e.stripe_price_id,
+                e.current_period_start::text as period_start, e.current_period_end::text as period_end
+           from workspace_entitlements e
+           join workspace_memberships m on m.workspace_id=e.workspace_id and m.role='owner'
+               and e.workspace_id='personal:' || m.user_id
+          where e.product='voice_assistant' and e.stripe_customer_id=$1 and e.stripe_subscription_id=$2
+            and e.stripe_price_id is not null
+          for update of e`, [event.customerId, event.subscriptionId],
+      );
+      if (binding) {
+        effective = { kind: "apply", update: {
+          ...event,
+          customerId: event.customerId, subscriptionId: event.subscriptionId,
+          workspaceId: binding.workspace_id, userId: binding.user_id, priceId: binding.stripe_price_id,
+          status: event.eventType === "customer.subscription.deleted" ? "canceled" : "inactive",
+          periodStart: binding.period_start, periodEnd: binding.period_end,
+        } };
+      }
+    }
+    return applyResolvedVoiceBillingEventUnlocked(effective, tx, queuePolicyReconciliation);
+  });
 }
 
 async function recordVoiceStripePolicyResult(
@@ -875,7 +1034,7 @@ async function recordVoiceStripePolicyResult(
                                           else now() + interval '1 minute' end,
             policy_reconciled_at = case when $2 then now() else null end,
             policy_error = case when $2 then null else $3 end
-      where event_id = $1 and processing_state = 'processed'`,
+      where event_id = $1 and processing_state = 'processed' and policy_reconciliation_state = 'pending'`,
     [eventId, success, error?.slice(0, 1_000) ?? null],
   );
 }
@@ -943,38 +1102,48 @@ export async function processVoiceStripeEvent(
 ): Promise<{ state: "processed" | "ignored" | "duplicate"; outcomeCode: string }> {
   const config = deps.config ?? getVoiceStripeConfig();
   if (!config) throw new Error("Voice billing is not configured");
-  const stripe = deps.stripe ?? (await createVoiceStripeClient(config.secretKey));
-  const payloadSha256 = createHash("sha256").update(rawBody).digest("hex");
-  const resolution = await resolveVoiceBillingEvent(
-    event,
-    payloadSha256,
-    config,
-    stripe,
+  if (!validEventEnvelope(event)) throw new Error("Invalid verified Stripe event envelope");
+  const sql = deps.sql ?? await getSql();
+  const [receipt] = await sql.query<{ event_id: string }>(
+    "select event_id from voice_stripe_events where event_id=$1", [event.id],
   );
-  const applied = await applyResolvedVoiceBillingEvent(resolution, deps.sql, true);
-  if (resolution.kind === "apply" && applied.state !== "ignored") {
+  let applied: Awaited<ReturnType<typeof applyResolvedVoiceBillingEvent>> = {
+    state: "duplicate", outcomeCode: "DUPLICATE_EVENT",
+  };
+  if (!receipt) {
+    const stripe = deps.stripe ?? await createVoiceStripeClient(config.secretKey);
+    const payloadSha256 = createHash("sha256").update(rawBody).digest("hex");
+    const resolution = await resolveVoiceBillingEvent(event, payloadSha256, config, stripe);
+    applied = await applyResolvedVoiceBillingEvent(resolution, sql, true);
+  }
+  if (applied.state === "ignored" || event.livemode !== config.expectedLivemode) return applied;
+  const [pending] = await sql.query<{ workspace_id: string }>(
+    `select workspace_id from voice_stripe_events where event_id=$1 and livemode=$2 and workspace_id is not null
+       and processing_state='processed' and policy_reconciliation_state='pending'`, [event.id, event.livemode],
+  );
+  if (pending) {
     const reconcile =
       deps.reconcileWorkspacePolicy ??
       (await import("./maintenance.server")).reconcileWorkspaceVoicePolicy;
     try {
-      const policy = await reconcile(resolution.update.workspaceId, deps.sql);
+      const policy = await reconcile(pending.workspace_id, sql);
       await recordVoiceStripePolicyResult(
-        resolution.update.eventId,
+        event.id,
         policy.failed === 0,
         policy.failed === 0
           ? null
           : "Voice provider policy reconciliation is still pending",
-        deps.sql ?? (await getSql()),
+        sql,
       );
     } catch (error) {
       // The signed event and entitlement are already durable. Leave its policy
       // work pending for the internal worker instead of depending on Stripe to
       // redeliver the original event.
       await recordVoiceStripePolicyResult(
-        resolution.update.eventId,
+        event.id,
         false,
         error instanceof Error ? error.message : "Unknown policy error",
-        deps.sql ?? (await getSql()),
+        sql,
       );
     }
   }

@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { getSql } from "../../src/lib/db";
-import { ensurePersonalWorkspace } from "../../src/lib/workspaces/repository.server";
+import { composeVoicePrompt, DEFAULT_RECORDING_DISCLOSURE } from "../../src/lib/voice/prompt.server";
+import { DEFAULT_VOICE_GREETING } from "../../src/lib/voice/types";
+import { ensurePersonalWorkspace, saveAgentProfile } from "../../src/lib/workspaces/repository.server";
 import {
   ensureVoiceAssistantDraft,
   getVoiceSetup,
@@ -21,6 +23,20 @@ describe("voice assistant foundation", () => {
     expect(second.id).toBe(first.id);
     expect(first.status).toBe("draft");
     expect(first.providerAgentId).toBeNull();
+  });
+
+  it("keeps custom greetings subordinate to consent and inbound call limits", async () => {
+    const owner = `greeting-${randomUUID()}`;
+    const workspace = await ensurePersonalWorkspace(owner);
+    await saveAgentProfile(owner, workspace.id, { displayName: "Alex Agent", timezone: "America/Los_Angeles" });
+    const greeting = "Your appointment is confirmed. We will text you the details.";
+    const prompt = await composeVoicePrompt(owner, workspace.id, { greeting });
+    expect(prompt.recordingDisclosure).toBe(DEFAULT_RECORDING_DISCLOSURE);
+    const [preferences, rules] = prompt.systemPrompt.split("Non-negotiable operating rules:");
+    expect(preferences).toContain(JSON.stringify(greeting));
+    expect(rules).not.toContain(greeting);
+    expect(rules).toContain("affirmatively consents to both recording and transcription");
+    expect(rules).toContain(`If it conflicts, use "${DEFAULT_VOICE_GREETING}" instead`);
   });
 
   it("keeps prompt changes as immutable versions", async () => {

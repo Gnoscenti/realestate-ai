@@ -44,10 +44,10 @@ export function demoVoiceConsoleState(): VoiceConsoleState {
     billing: {
       monthlyPriceCents: 2300,
       includedMinutes: 200,
-      checkoutAvailable: true,
+      checkoutAvailable: false,
       portalAvailable: false,
       message:
-        "$23 per month includes 200 completed inbound AI minutes. New calls pause after completed-call usage reaches 200 minutes; calls already in progress may finish. No overage is charged.",
+        "Enrollment is by invitation. The beta includes 200 inbound AI minutes for $23 per month. New calls pause at the limit. No overages.",
     },
     customization: voicePromptCustomizationSchema.parse({}),
     checklist: voiceSetupChecklistSchema.parse({}),

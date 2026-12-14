@@ -59,7 +59,7 @@ Standalone scripts do not automatically load `.env.local`; load a dedicated priv
 
 ## Voice checkout activation
 
-Voice checkout requires all three server-only Production variables:
+Voice billing uses these three server-only Production variables:
 
 - `STRIPE_SECRET_KEY`: a valid key for the intended merchant and mode; prefer a restricted key with only the customer/price/Checkout/subscription/invoice/portal permissions this integration needs.
 - `STRIPE_VOICE_PRICE_ID`: an active **USD 2,300 cents, monthly, interval_count=1, per_unit, licensed recurring** price in that same account and mode.
@@ -77,6 +77,10 @@ invoice.payment_failed
 
 Reuse a matching existing price and endpoint when possible. Register only supported events, retain the endpoint's API version, and copy its actual signing secret directly to Vercel as a Production Secret. Never invent a `whsec_` value, weaken raw-body verification, or treat a checkout return URL as paid access. Social billing has its own `STRIPE_SOCIAL_PRICE_ID` and `STRIPE_SOCIAL_WEBHOOK_SECRET`; they are separate products/endpoints.
 
-After configuration, redeploy, verify price/account/mode, create and inspect an uncompleted checkout session, and confirm invalid webhook signatures are rejected. A separately authorized test-mode payment and signed delivery are needed to demonstrate subscription activation, replay, failure, and cancellation against Stripe. Do not charge a live card as a release smoke.
+Leave `VOICE_BETA_INVITED_USER_IDS` empty during validation. Rehearse subscription activation, replay, failed payment and cancellation in a separate Stripe sandbox with its own deployment and database. Confirm an invalid signature receives HTTP 400. An uncompleted Checkout Session does not verify payment or webhook delivery.
+
+Before opening invited production checkout, identify an operator-controlled, authorized Voice Assistant subscription using the exact live price and its personal workspace metadata (`product=voice_assistant`, `workspace_id`, `user_id`). Verify a signed `invoice.paid` delivery to the deployed voice endpoint and its matching `ENTITLEMENT_SYNCED` receipt in the production database. Set `VOICE_BETA_VERIFIED_STRIPE_EVENT_ID` to that event ID. Live signup rejects sandbox receipts. If no such production event exists, keep enrollment closed and arrange authorized internal validation; do not charge a live card as a release smoke.
+
+Keep the existing live Voice Product archived while the older public checkout is deployed. Keep the $23 Price unchanged. Unarchive the Product only after the invite-gated build is deployed and pre-beta checks are verified. Keep invites empty during any separately authorized operator-only production validation. Confirm the signed invoice receipt, real forwarded call and alert delivery before adding a small list of authenticated user IDs to `VOICE_BETA_INVITED_USER_IDS` and redeploying. The console and checkout handler verify the invite, receipt, Stripe mode, active Product and active Price. To stop enrollment, remove the invites and redeploy. Archiving the Product also closes checkout while lifecycle webhooks and existing billing management continue to work.
 
 If Stripe authentication is unavailable, leave checkout honestly locked and record that blocker. Adding billing variables alone does not activate Retell/Twilio or establish the broker/consent/worker prerequisites in [the production runbook](PRODUCTION-OPERATOR-RUNBOOK.md).

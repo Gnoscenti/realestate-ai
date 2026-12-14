@@ -48,7 +48,7 @@ async function unlock(page:Page) {
   await expect(page.getByTestId("entitled-workspace")).toBeVisible();
 }
 
-test("confirmed onboarding follows its signed-in owner across browsers and stays out of another account", async ({ page, browser }) => {
+test("confirmed onboarding follows its signed-in owner across browsers and stays out of another account", async ({ page, browser, request }) => {
   await signUp(page);
   await unlock(page);
   await page.goto("/");
@@ -74,6 +74,28 @@ test("confirmed onboarding follows its signed-in owner across browsers and stays
     await expect(stranger.getByLabel("Your real-estate website", { exact: true })).toBeVisible();
     await expect(stranger.getByText(name, { exact: true })).toHaveCount(0);
     await expect(stranger.getByText("Owner's confirmed brokerage", { exact: true })).toHaveCount(0);
+
+    // Exercise the deployed GET handler with real, independent Better Auth cookies.
+    // The endpoint rejects foreign workspaces before checking the media identifier.
+    const session = await page.request.get("/api/auth/get-session");
+    expect(session.ok()).toBe(true);
+    const { user } = await session.json();
+    const ownCalls = `/api/voice/calls?${new URLSearchParams({ workspaceId: `personal:${user.id}` })}`;
+    const playback = `${ownCalls}&recording=voice_call_${randomUUID()}`;
+    const ownLog = await page.request.get(ownCalls);
+    expect(ownLog.status()).toBe(200);
+    expect((await ownLog.json()).calls).toEqual([]);
+    const missingMedia = await page.request.get(playback);
+    expect(missingMedia.status()).toBe(404);
+    expect(await missingMedia.text()).toBe("");
+    for (const url of [ownCalls, playback]) {
+      const foreign = await stranger.request.get(url);
+      expect(foreign.status()).toBe(404);
+      expect(await foreign.json()).toEqual({ error: "Workspace not found" });
+      const anonymous = await request.get(url);
+      expect(anonymous.status()).toBe(401);
+      expect(await anonymous.json()).toEqual({ error: "Unauthorized" });
+    }
   } finally {
     await device.close();
     await other.close();
@@ -270,8 +292,8 @@ test("a visitor can explore the demo workspace without an account, and the serve
   // The banner stays on screen on long pages.
   await page.mouse.wheel(0, 5000);
   await expect(page.getByTestId("demo-banner")).toBeInViewport();
-  await page.getByRole("button", { name: "Subscribe — $23/month" }).click();
-  await expect(page.getByText("You're exploring the demo with sample data. Create a free account to use this feature.").first()).toBeVisible();
+  await expect(page.getByRole("button", { name: /subscribe/i })).toHaveCount(0);
+  await expect(page.getByTestId("demo-locked-notice")).toContainText("Enrollment is closed to the public");
 
   await page.goto("/aieo");
   await expect(page.getByText("Your personalized CiteLock guide works with your own account.")).toBeVisible();

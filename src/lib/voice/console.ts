@@ -22,7 +22,7 @@ export const FORWARDING_GUIDES: Record<ForwardingGuideKey, ForwardingGuide> = {
       "Ask for conditional forwarding only, keep your normal phone as the first destination, and enter the AI number shown here.",
     ],
     caution:
-      "Do not enable unconditional forwarding unless you intentionally want every call sent to the assistant.",
+      "Leave unconditional forwarding off so calls you answer stay on your own line.",
   },
   android: {
     title: "Android",
@@ -115,9 +115,13 @@ export function isVoiceChecklistComplete(
 }
 
 export function voiceReadinessLabel(
-  state: Pick<VoiceConsoleState, "setup" | "readyForMissedCalls">,
+  state: Pick<VoiceConsoleState, "setup" | "entitlement" | "readyForMissedCalls">,
 ): string {
+  if (state.entitlement.reason === "VOICE_SOLE_MEMBERSHIP_REQUIRED") return "Solo workspace required";
   if (state.readyForMissedCalls) return "Ready for missed calls";
+  if (state.entitlement.state === "allowance_exhausted") return "Paused at 200 minutes";
+  if (state.setup.assistant.status === "paused") return "Calls paused";
+  if (state.setup.assistant.status === "canceled") return "Canceled";
   if (state.setup.assistant.status === "provisioning") return "Provisioning";
   if (state.setup.assistant.status === "failed") return "Setup needs attention";
   if (state.setup.assistant.status === "active") return "Finish forwarding test";
@@ -136,8 +140,11 @@ export function formatVoicePhone(value: string | null): string {
 export function safeRecordingUrl(value: string | null): string | null {
   if (!value) return null;
   try {
-    const parsed = new URL(value);
-    return parsed.protocol === "https:" ? parsed.toString() : null;
+    if (!value.startsWith("/api/voice/calls?")) return null;
+    const parsed = new URL(value, "https://voice.invalid");
+    if (parsed.pathname !== "/api/voice/calls" || !parsed.searchParams.get("recording") ||
+        !parsed.searchParams.get("workspaceId")) return null;
+    return parsed.pathname + parsed.search;
   } catch {
     return null;
   }

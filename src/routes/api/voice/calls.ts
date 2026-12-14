@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { auth } from "@/lib/auth/server";
-import { listVoiceCalls } from "@/lib/voice/calls.server";
+import { listVoiceCalls, readVoiceRecording } from "@/lib/voice/calls.server";
 
 function hasControlCharacter(value: string): boolean {
   return Array.from(value).some(
@@ -31,6 +31,15 @@ async function getCalls(request: Request): Promise<Response> {
     );
   }
   try {
+    const recording = url.searchParams.get("recording");
+    if (recording !== null) {
+      if (!recording || recording.length > 240 || hasControlCharacter(recording)) {
+        return Response.json({ error: "Invalid call identifier" }, { status: 400 });
+      }
+      return await readVoiceRecording(session.user.id, workspaceId, recording, {
+        range: request.headers.get("range"),
+      });
+    }
     const calls = await listVoiceCalls(session.user.id, workspaceId, {
       limit,
       before: url.searchParams.get("before") ?? undefined,

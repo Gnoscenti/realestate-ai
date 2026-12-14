@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import type {
+  LocalNumberRequest,
   ReservedPhoneNumber,
   SipRoutingResult,
   TelephonyProvider,
 } from "./providers.server";
-import { VoiceProviderError } from "./retell.server";
+import { AmbiguousVoiceProviderMutationError, VoiceProviderError } from "./retell.server";
 
 type FetchLike = typeof fetch;
 
@@ -17,11 +18,15 @@ interface TwilioNumber {
 interface TwilioTrunk {
   sid?: string;
   domain_name?: string;
+  recording?: { mode?: string };
+  transfer_mode?: string;
+  disaster_recovery_url?: string | null;
 }
 
 interface TwilioOriginationUrl {
   sid?: string;
   sip_url?: string;
+  enabled?: boolean;
 }
 
 function asObject(value: unknown): Record<string, unknown> | null {
@@ -91,11 +96,7 @@ export class TwilioTelephonyProvider implements TelephonyProvider {
     return body;
   }
 
-  async reserveLocalNumber(input: {
-    country: "US";
-    areaCode?: string;
-    idempotencyKey: string;
-  }): Promise<ReservedPhoneNumber> {
+  async reserveLocalNumber(input: LocalNumberRequest): Promise<ReservedPhoneNumber> {
     const areaCode = input.areaCode ?? this.options.defaultAreaCode;
     if (!areaCode || !/^\d{3}$/.test(areaCode)) {
       throw new Error("A three-digit area code is required to provision a number");
@@ -115,17 +116,29 @@ export class TwilioTelephonyProvider implements TelephonyProvider {
       FriendlyName: friendlyName,
       PageSize: "20",
     });
-    const existing = await this.request<{ incoming_phone_numbers?: TwilioNumber[] }>(
-      `${accountBase}/IncomingPhoneNumbers.json?${query}`,
-      { method: "GET" },
-    );
-    const found = existing.incoming_phone_numbers?.find(
-      (number) => number.friendly_name === friendlyName,
-    );
-    if (found?.sid && found.phone_number) {
-      return { phoneNumberSid: found.sid, e164: found.phone_number };
-    }
+    const findReservedNumber = async (): Promise<ReservedPhoneNumber | null> => {
+      const inventory = await this.request<{ incoming_phone_numbers?: TwilioNumber[] }>(
+        `${accountBase}/IncomingPhoneNumbers.json?${query}`, { method: "GET" },
+      );
+      const matches = inventory?.incoming_phone_numbers?.filter(
+        (number) => number.friendly_name === friendlyName,
+      );
+      if (!matches || matches.length > 1) {
+        throw new AmbiguousVoiceProviderMutationError("Twilio number inventory");
+      }
+      const [number] = matches;
+      if (!number) return null;
+      if (!number.sid || !number.phone_number) {
+        throw new AmbiguousVoiceProviderMutationError("Twilio number inventory");
+      }
+      return { phoneNumberSid: number.sid, e164: number.phone_number };
+    };
 
+    const existing = await findReservedNumber();
+    if (existing) return existing;
+    if (input.reconcileOnly) throw new AmbiguousVoiceProviderMutationError("Twilio number purchase");
+
+    await input.setPurchaseAttempted(true);
     let created: TwilioNumber;
     try {
       created = await this.request<TwilioNumber>(
@@ -139,22 +152,16 @@ export class TwilioTelephonyProvider implements TelephonyProvider {
     } catch (error) {
       // A timeout or 5xx can occur after Twilio has charged for the number.
       // Re-list using the deterministic name before allowing a retry.
-      const reconciled = await this.request<{
-        incoming_phone_numbers?: TwilioNumber[];
-      }>(`${accountBase}/IncomingPhoneNumbers.json?${query}`, { method: "GET" });
-      const purchased = reconciled.incoming_phone_numbers?.find(
-        (number) => number.friendly_name === friendlyName,
-      );
-      if (purchased?.sid && purchased.phone_number) {
-        return {
-          phoneNumberSid: purchased.sid,
-          e164: purchased.phone_number,
-        };
+      if (error instanceof VoiceProviderError && [400, 401, 403, 404, 422, 429].includes(error.status)) {
+        await input.setPurchaseAttempted(false);
+        throw error;
       }
-      throw error;
+      const purchased = await findReservedNumber().catch(() => null);
+      if (purchased) return purchased;
+      throw new AmbiguousVoiceProviderMutationError("Twilio number purchase", { cause: error });
     }
     if (!created.sid || !created.phone_number) {
-      throw new Error("Twilio did not return the purchased phone number");
+      throw new AmbiguousVoiceProviderMutationError("Twilio number purchase");
     }
     return { phoneNumberSid: created.sid, e164: created.phone_number };
   }
@@ -205,19 +212,27 @@ export class TwilioTelephonyProvider implements TelephonyProvider {
     phoneNumberSid: string;
     retellSipUri: string;
   }): Promise<SipRoutingResult> {
-    if (!/^sip:/i.test(input.retellSipUri)) {
-      throw new Error("Retell origination address must be a SIP URI");
+    if (input.retellSipUri !== "sip:sip.retellai.com") {
+      throw new Error("Unexpected Retell origination address");
     }
     const trunk = await this.ensureTrunk();
+    if (trunk.recording?.mode !== "do-not-record" || trunk.transfer_mode !== "disable-all" ||
+        trunk.disaster_recovery_url) {
+      throw new Error("Verify dedicated Twilio trunk recording, transfers, and fallback are disabled");
+    }
     const urls = await this.request<{ origination_urls?: TwilioOriginationUrl[] }>(
       `https://trunking.twilio.com/v1/Trunks/${encodeURIComponent(
         trunk.sid as string,
       )}/OriginationUrls?PageSize=1000`,
       { method: "GET" },
     );
-    let origination = urls.origination_urls?.find(
+    if (!Array.isArray(urls.origination_urls) || urls.origination_urls.some(
+      entry => entry.enabled !== false && entry.sip_url !== input.retellSipUri,
+    )) throw new Error("Unexpected Twilio SIP origination route");
+    let origination = urls.origination_urls.find(
       (entry) => entry.sip_url === input.retellSipUri,
     );
+    if (origination && !origination.enabled) throw new Error("Retell SIP origination route is disabled");
     if (!origination?.sid) {
       origination = await this.request<TwilioOriginationUrl>(
         `https://trunking.twilio.com/v1/Trunks/${encodeURIComponent(
@@ -262,11 +277,16 @@ export class TwilioTelephonyProvider implements TelephonyProvider {
   }
 
   async releaseNumber(phoneNumberSid: string): Promise<void> {
-    await this.request(
-      `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(
-        this.options.accountSid,
-      )}/IncomingPhoneNumbers/${encodeURIComponent(phoneNumberSid)}.json`,
-      { method: "DELETE" },
-    );
+    try {
+      await this.request(
+        `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(
+          this.options.accountSid,
+        )}/IncomingPhoneNumbers/${encodeURIComponent(phoneNumberSid)}.json`,
+        { method: "DELETE" },
+      );
+    } catch (error) {
+      if (error instanceof VoiceProviderError && error.status === 404) return;
+      throw error;
+    }
   }
 }
